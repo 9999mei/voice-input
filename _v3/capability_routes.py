@@ -1,21 +1,20 @@
-"""能力型 API：只转写 / 润色 / 翻译 / OCR 预处理预览 / OCR+翻译 / 原位 OCR。产品流不得用这些接口入队。"""
+"""能力型 API：只转写 / 润色 / 文本翻译 / OCR+翻译 / 原位 OCR。产品流不得用这些接口入队。
+
+- `/api/v1/translate` 与 `/api/v1/polish` 走 Ollama `qwen3.5:4b`；
+- `/api/v1/ocr-inplace` 与 `/api/v1/ocr-translate` 统一走常驻 RapidOCR + 本地轻量 NMT（`_nmt.py`），
+  `mode="raw"` 仅做 OCR，不检查也不依赖 NMT；自动方向判定按真实待翻译文本，避免代码干扰。
+"""
 from __future__ import annotations
 
 import asyncio
-import json
-from typing import Any
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.encoders import jsonable_encoder
-from pydantic import ValidationError
 
 from _contracts import (
     DEFAULT_TRANSLATE_LANG_PAIR,
     ErrorCode,
     LogicError,
     OcrInplaceResponse,
-    OcrPreprocessParams,
-    OcrPreprocessPreviewResponse,
     OcrTranslateMode,
     OcrTranslateResponse,
     PolishRequest,
@@ -25,9 +24,9 @@ from _contracts import (
     TranslateResponse,
     validate_direction_override,
 )
-from _ocr_text import join_block_texts
+from _nmt import extract_translatable_segments_text
+from _ocr_text import block_segments, join_block_texts
 from _translate import resolve_translation_direction
-from _v3.http import validation_error_message
 from _v3.limits import AUDIO_UPLOAD_NOTE, IMAGE_UPLOAD_NOTE, read_single_form_file
 from _v3.runtime import Runtime, decode_uploaded_audio
 
@@ -41,35 +40,6 @@ def _validate_ocr_direction(
         return validate_direction_override(lang_pair, source_lang, target_lang)
     except ValueError as exc:
         raise LogicError(ErrorCode.invalid_request, str(exc)) from exc
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"preprocess_params 含非法数值常量: {token}")
-
-
-def _parse_preprocess_params(raw: str | None) -> OcrPreprocessParams | None:
-    """解析可选 JSON 表单字段 preprocess_params：None/空白视为未提供；拒 NaN/Infinity 与非法字段。"""
-    if raw is None or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw, parse_constant=_reject_json_constant)
-    except ValueError as exc:
-        raise LogicError(ErrorCode.invalid_request, f"preprocess_params 必须是合法 JSON 对象: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise LogicError(ErrorCode.invalid_request, "preprocess_params 必须是 JSON 对象")
-    try:
-        return OcrPreprocessParams.model_validate(parsed)
-    except ValidationError as exc:
-        errors = list(exc.errors())
-        raise LogicError(
-            ErrorCode.invalid_request,
-            validation_error_message(errors),
-            details={"errors": jsonable_encoder(errors, custom_encoder={Exception: str})},
-        ) from exc
-
-
-def _enabled_ocr_presets(runtime: Runtime):
-    return tuple(preset for preset in runtime.config.load().ocr_preprocess_presets if preset.enabled)
 
 
 def build_capability_router(runtime: Runtime) -> APIRouter:
@@ -116,29 +86,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
             raise LogicError(ErrorCode.translate_failed, "翻译能力不可用")
         return await asyncio.to_thread(runtime.translate, body)
 
-    @router.post(
-        "/api/v1/ocr/preview",
-        response_model=OcrPreprocessPreviewResponse,
-        operation_id="ocr_preview_api_v1_ocr_preview_post",
-        description=IMAGE_UPLOAD_NOTE,
-    )
-    async def ocr_preview(
-        request: Request,
-        preprocess_params: str | None = Form(default=None),
-        image: UploadFile | None = File(default=None),
-    ) -> OcrPreprocessPreviewResponse:
-        del image
-        parsed_params = _parse_preprocess_params(preprocess_params)
-        if runtime.ocr_preview is None:
-            raise LogicError(ErrorCode.ocr_failed, "OCR 预处理预览能力不可用")
-        payload = await read_single_form_file(
-            request,
-            field="image",
-            limit=runtime.max_upload_bytes,
-            missing="必须提供图片",
-        )
-        return await asyncio.to_thread(runtime.ocr_preview, payload, parsed_params)
-
     @router.post("/api/v1/ocr-translate", response_model=OcrTranslateResponse, description=IMAGE_UPLOAD_NOTE)
     async def ocr_translate(
         request: Request,
@@ -146,8 +93,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
         lang_pair: str = Form(default=DEFAULT_TRANSLATE_LANG_PAIR),
         source_lang: str | None = Form(default=None),
         target_lang: str | None = Form(default=None),
-        lang: str | None = Form(default=None),
-        preprocess_params: str | None = Form(default=None),
         image: UploadFile | None = File(default=None),
     ) -> OcrTranslateResponse:
         del image
@@ -155,7 +100,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
         override: tuple[str, str] | None = None
         if mode == OcrTranslateMode.translate:
             norm_pair, override = _validate_ocr_direction(lang_pair, source_lang, target_lang)
-        parsed_params = _parse_preprocess_params(preprocess_params)
         if runtime.ocr is None:
             raise LogicError(ErrorCode.ocr_failed, "OCR 能力不可用")
         payload = await read_single_form_file(
@@ -164,16 +108,7 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
             limit=runtime.max_upload_bytes,
             missing="必须提供图片",
         )
-        ocr_kwargs: dict[str, Any] = {}
-        if lang:
-            ocr_kwargs["lang"] = lang
-        if parsed_params is not None:
-            ocr_kwargs["preprocess_params"] = parsed_params
-        else:
-            ocr_kwargs["presets"] = _enabled_ocr_presets(runtime)
-        ocr_result = await asyncio.to_thread(runtime.ocr, payload, **ocr_kwargs)
-        ocr_text = ocr_result.text
-        ocr_meta = ocr_result.meta
+        ocr_text = await asyncio.to_thread(runtime.ocr, payload)
         if not (ocr_text or "").strip():
             raise LogicError(ErrorCode.ocr_failed, "OCR 未识别到文字")
         if mode == OcrTranslateMode.raw:
@@ -181,18 +116,19 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
                 text=ocr_text,
                 ocr_text=ocr_text,
                 mode=OcrTranslateMode.raw,
-                ocr_meta=ocr_meta,
             )
-        if runtime.translate is None:
-            raise LogicError(ErrorCode.translate_failed, "翻译能力不可用")
+        translator = runtime.translate_ocr
+        if translator is None:
+            raise LogicError(ErrorCode.translate_failed, "本地截屏翻译能力不可用")
+        direction_sample = extract_translatable_segments_text(ocr_text.split("\n")) or ocr_text
         direction = resolve_translation_direction(
-            ocr_text,
+            direction_sample,
             lang_pair=norm_pair,
             source_lang=override[0] if override else None,
             target_lang=override[1] if override else None,
         )
         translated = await asyncio.to_thread(
-            runtime.translate,
+            translator,
             TranslateRequest(
                 text=ocr_text,
                 lang_pair=direction.lang_pair,
@@ -209,7 +145,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
             target_lang=direction.target_lang,
             direction_mode=direction.mode,
             chunks=translated.chunks,
-            ocr_meta=ocr_meta,
         )
 
     @router.post("/api/v1/ocr-inplace", response_model=OcrInplaceResponse, description=IMAGE_UPLOAD_NOTE)
@@ -219,7 +154,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
         lang_pair: str = Form(default=DEFAULT_TRANSLATE_LANG_PAIR),
         source_lang: str | None = Form(default=None),
         target_lang: str | None = Form(default=None),
-        lang: str | None = Form(default=None),
         image: UploadFile | None = File(default=None),
     ) -> OcrInplaceResponse:
         del image
@@ -235,22 +169,12 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
             limit=runtime.max_upload_bytes,
             missing="必须提供图片",
         )
-        ocr_kwargs: dict[str, Any] = {
-            "presets": _enabled_ocr_presets(runtime),
-        }
-        if lang:
-            ocr_kwargs["lang"] = lang
         # ocr_layout 的契约：识别不到文字即抛 ocr_failed，否则块非空、全文由块派生（块间空一行）
-        layout_result = await asyncio.to_thread(
-            runtime.ocr_layout,
-            payload,
-            **ocr_kwargs,
-        )
+        layout_result = await asyncio.to_thread(runtime.ocr_layout, payload)
         width = layout_result.image_width
         height = layout_result.image_height
         ocr_text = layout_result.ocr_text
         blocks = layout_result.blocks
-        ocr_meta = layout_result.meta
         if mode == OcrTranslateMode.raw:
             blocks = [block.model_copy(update={"translated_text": block.ocr_text}) for block in blocks]
             return OcrInplaceResponse(
@@ -260,12 +184,13 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
                 image_width=width,
                 image_height=height,
                 blocks=blocks,
-                ocr_meta=ocr_meta,
             )
         if runtime.translate_blocks is None:
             raise LogicError(ErrorCode.translate_failed, "分块翻译能力不可用")
+        hard_items = [seg.text for block in blocks for seg in block_segments(block.lines)]
+        direction_sample = extract_translatable_segments_text(hard_items) or ocr_text
         direction = resolve_translation_direction(
-            ocr_text,
+            direction_sample,
             lang_pair=norm_pair,
             source_lang=override[0] if override else None,
             target_lang=override[1] if override else None,
@@ -288,7 +213,6 @@ def build_capability_router(runtime: Runtime) -> APIRouter:
             image_width=width,
             image_height=height,
             blocks=blocks,
-            ocr_meta=ocr_meta,
         )
 
     return router

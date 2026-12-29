@@ -30,6 +30,7 @@ from _contracts import (
     OcrTextBlock,
     PolishRequest,
     PolishResponse,
+    SetupCapability,
     SetupTaskKind,
     SttResponse,
     TranslateRequest,
@@ -44,9 +45,15 @@ from _jobs_service import JobsService
 from _linux.conflicts import scan_hotkey_conflicts
 from _linux.evdev_keyboards import readable_keyboard_paths
 from _logs import LogService
-from _ocr import list_tesseract_languages
-from _ocr_layout import extract_ocr_layout_with_meta, extract_ocr_text_with_meta
-from _ocr_preprocess import render_ocr_preprocess_preview
+from _nmt import (
+    LocalNmtEngine,
+    probe_nmt_capability,
+    probe_nmt_models,
+    translate_blocks_nmt,
+    translate_text_nmt,
+)
+from _ocr import probe_ocr_engine
+from _ocr_layout import extract_ocr_layout_result, extract_ocr_text
 from _ollama import OllamaClient
 from _paths import INTERNAL_SETUP_WORKER_FLAG, PROGRAM_ROOT, STATIC_V3, AppPaths, default_app_paths, internal_subcommand
 from _platform._common import list_audio_input_devices
@@ -55,7 +62,7 @@ from _platform.system_proxy import SystemProxyReader, merge_proxy_env, read_os_s
 from _polish import polish_text
 from _ports import DEFAULT_SERVER_PORT, local_ports
 from _session_finals import SessionFinalIndex
-from _translate import translate_blocks as translate_ocr_blocks, translate_text
+from _translate import translate_text
 from _utterance import UtteranceService
 from _v3.auth import AuthSettings
 from _v3.component_routes import ComponentRegistry
@@ -73,6 +80,8 @@ from _v3.runtime_install import (
 )
 from _v3.setup_actions import (
     asr_download_action,
+    nmt_download_action,
+    nmt_download_cleanup,
     ollama_asset,
     ollama_install_action,
     ollama_install_cleanup,
@@ -111,7 +120,8 @@ class SystemAdapters:
     popen: Callable[..., subprocess.Popen] = subprocess.Popen
     which: Callable[[str], str | None] = shutil.which
     portal_version: Callable[[str], tuple[int | None, str | None]] = dbus_portal_version
-    ocr_languages: Callable[[], list[str]] | None = None
+    ocr_probe: Callable[[], SetupCapability] | None = None
+    nmt_engine: LocalNmtEngine | None = None
     keyboard_devices: Callable[[], list[str]] = readable_keyboard_paths
     list_ips: Callable[[], list[str]] | None = None
     list_audio_inputs: Callable[[], AudioInputListResponse] | None = None
@@ -175,6 +185,10 @@ def setup_task_actions(
         )
 
     return {
+        SetupTaskKind.nmt_download: nmt_download_action(
+            models_dir=paths.nmt_models_dir,
+            client_factory=release_client,
+        ),
         SetupTaskKind.ollama_pull: lambda report: ollama_pull_action(
             client_factory=lambda: _client(endpoints.ollama_url, adapters, timeout=long_read),
             model=_model(config),
@@ -233,6 +247,10 @@ def setup_task_kinds(paths: AppPaths, adapters: SystemAdapters) -> dict[SetupTas
         return asr_runtime_disk_budget(paths, paths.os_name, chosen)
 
     return {
+        SetupTaskKind.nmt_download: TaskKindSpec(
+            disk=lambda: (paths.nmt_models_dir, 350 * 1024 * 1024),
+            cleanup=lambda: nmt_download_cleanup(paths.nmt_models_dir),
+        ),
         SetupTaskKind.ollama_install: TaskKindSpec(disk=lambda: (paths.ollama_install_dir, 2 * GIB),
                                                    cleanup=lambda: ollama_install_cleanup(paths.ollama_install_dir)),
         SetupTaskKind.ollama_pull: TaskKindSpec(disk=lambda: (paths.ollama_models, 4 * GIB)),
@@ -289,24 +307,28 @@ def _setup_service(
         )
         return scan_hotkey_conflicts(bindings, run=adapters.run, which=adapters.which)
 
-    ocr_languages = adapters.ocr_languages or list_tesseract_languages
+    ocr_probe = adapters.ocr_probe or probe_ocr_engine
+    nmt_dirs = (paths.nmt_models_dir, paths.bundled_nmt_models_dir)
+    nmt_probe = lambda: probe_nmt_models(nmt_dirs)  # noqa: E731
+    nmt_cap_probe = lambda: probe_nmt_capability(nmt_dirs)  # noqa: E731
 
     def capabilities(session: str):
         if paths.os_name == "windows":
             from _platform.windows import WindowsPlatformAdapter
 
-            return WindowsPlatformAdapter(which=adapters.which, ocr_languages=ocr_languages).capabilities()
+            return [*WindowsPlatformAdapter(which=adapters.which, ocr_probe=ocr_probe).capabilities(), nmt_cap_probe()]
         if paths.os_name == "macos":
             from _platform.macos import MacOSPlatformAdapter
 
-            return MacOSPlatformAdapter(temp_dir=paths.temp_dir, ocr_languages=ocr_languages).capabilities()
+            return [*MacOSPlatformAdapter(temp_dir=paths.temp_dir, ocr_probe=ocr_probe).capabilities(), nmt_cap_probe()]
         return [
             *probe_capabilities(
                 session=session,
                 which=adapters.which,
                 portal_version=adapters.portal_version,
-                ocr_languages=ocr_languages,
                 keyboard_devices=adapters.keyboard_devices,
+                ocr_probe=ocr_probe,
+                nmt_probe=nmt_cap_probe,
             ),
             hotkey_conflicts_capability(hotkey_scan),
         ]
@@ -328,6 +350,7 @@ def _setup_service(
         ollama=ollama_probe,
         asr_weights=lambda: probe_asr_weights(paths.asr_model_dir),
         capabilities=capabilities,
+        nmt=nmt_probe,
         asr_variant=lambda: asr_variant(paths),
         asr_hardware=cached_hardware.get,
     )
@@ -346,6 +369,7 @@ def _setup_service(
         ollama_has_model=lambda: ollama_probe().has_model,
         asr_runtime_installed=paths.asr_manifest.is_file,
         asr_weights_complete=lambda: probe_asr_weights(paths.asr_model_dir).complete,
+        nmt_models_complete=lambda: nmt_probe().complete,
         asr_hardware_probe=raw_hardware_probe,
         asr_installed_variant=lambda: asr_variant(paths),
         asr_runtime_on_disk=lambda: paths.asr_manifest.exists() or paths.asr_venv.exists(),
@@ -403,6 +427,12 @@ def compose_production_runtime(
     def translate(request: TranslateRequest) -> TranslateResponse:
         return translate_text(request, model=config.load().ollama_model, client=ollama)
 
+    nmt_dirs = (paths.nmt_models_dir, paths.bundled_nmt_models_dir)
+    nmt_engine = adapters.nmt_engine or LocalNmtEngine(nmt_dirs)
+
+    def translate_ocr(request: TranslateRequest) -> TranslateResponse:
+        return translate_text_nmt(request, engine=nmt_engine)
+
     def translate_blocks(
         blocks: list[OcrTextBlock],
         *,
@@ -410,13 +440,12 @@ def compose_production_runtime(
         target_lang: str,
         lang_pair: str = DEFAULT_TRANSLATE_LANG_PAIR,
     ) -> list[OcrTextBlock]:
-        return translate_ocr_blocks(
+        return translate_blocks_nmt(
             blocks,
             source_lang=source_lang,
             target_lang=target_lang,
             lang_pair=lang_pair,
-            model=config.load().ollama_model,
-            client=ollama,
+            engine=nmt_engine,
         )
 
     utterance = UtteranceService(
@@ -475,10 +504,10 @@ def compose_production_runtime(
         transcribe=transcribe,
         polish=polish,
         translate=translate,
+        translate_ocr=translate_ocr,
         translate_blocks=translate_blocks,
-        ocr=extract_ocr_text_with_meta,
-        ocr_layout=extract_ocr_layout_with_meta,
-        ocr_preview=render_ocr_preprocess_preview,
+        ocr=extract_ocr_text,
+        ocr_layout=extract_ocr_layout_result,
         decode_audio=decode_audio_to_pcm16k,
         stream_provider=SidecarStreamProvider(asr),
         setup=setup,
@@ -504,7 +533,7 @@ def build_production_app(
     ports = local_ports(environ)
     paths.config_root.mkdir(mode=0o700, parents=True, exist_ok=True)  # 首次运行：令牌与证书所在目录只给本用户
     token = load_or_create_token(paths.token)
-    adapters = SystemAdapters(environ=environ, ocr_languages=list_tesseract_languages)
+    adapters = SystemAdapters(environ=environ)
     endpoints = ProductionEndpoints(port=ports.server, sidecar_url=ports.asr_url, ollama_url=ports.ollama_url)
     runtime = compose_production_runtime(paths=paths, token=token, adapters=adapters, endpoints=endpoints)
     return create_app(runtime, static_v3=static_v3), paths

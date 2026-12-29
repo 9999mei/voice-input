@@ -15,9 +15,10 @@ import pytest
 
 from _desktop.main_window import MainWindow, window_command
 from _paths import APP_DISPLAY_NAME, APP_USER_MODEL_ID, INTERNAL_WINDOW_FLAG, AppPaths
+from _platform.theme import THEME_BG_DARK_HEX, THEME_BG_LIGHT_HEX
 from _window import BackendMissing, pywebview_host, tls_policy
 from _window.__main__ import EXIT_BACKEND_MISSING, choose_backend, main
-from _window.commands import Quit, Show, encode, parse_command, pump_commands
+from _window.commands import Quit, SetTheme, Show, encode, parse_command, pump_commands
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,17 +36,31 @@ def test_tls_trusts_only_the_app_certificate_on_loopback(tmp_path):
         tls_policy.load_cert_der(tmp_path / "missing.pem")
 
 
-def test_stdin_commands_show_quit_and_eof():
+def test_stdin_commands_show_theme_quit_and_eof():
     assert parse_command('{"cmd": "show", "route": "/setup"}') == Show("/setup")
+    assert parse_command('{"cmd": "theme", "theme": "system", "effective": "dark"}') == SetTheme("system", "dark")
     assert parse_command('{"cmd": "quit"}') == Quit()
-    for junk in ("", "not json", '{"cmd": "show", "route": "https://evil"}', '{"cmd": "show", "route": "//evil"}', "[1]",
-                 '{"cmd": "reboot"}'):
+    for junk in (
+        "",
+        "not json",
+        '{"cmd": "show", "route": "https://evil"}',
+        '{"cmd": "show", "route": "//evil"}',
+        '{"cmd": "theme", "theme": "sepia", "effective": "dark"}',
+        '{"cmd": "theme", "theme": "dark", "effective": "system"}',
+        "[1]",
+        '{"cmd": "reboot"}',
+    ):
         assert parse_command(junk) is None
     assert parse_command(encode(Show("/history?x=1")).decode()) == Show("/history?x=1")
+    assert parse_command(encode(SetTheme("dark", "dark")).decode()) == SetTheme("dark", "dark")
     seen: list = []
-    pump_commands(io.StringIO('{"cmd": "show", "route": "/a"}\njunk\n{"cmd": "show", "route": "/b"}\n'),
-                  seen.append, lambda: seen.append("quit"))
-    assert seen == ["/a", "/b", "quit"]  # 读到 EOF 也退出
+    pump_commands(
+        io.StringIO('{"cmd": "show", "route": "/a"}\njunk\n{"cmd": "theme", "theme": "dark", "effective": "dark"}\n{"cmd": "show", "route": "/b"}\n'),
+        seen.append,
+        lambda: seen.append("quit"),
+        lambda t, e: seen.append(("theme", t, e)),
+    )
+    assert seen == ["/a", ("theme", "dark", "dark"), "/b", "quit"]  # 读到 EOF 也退出
     seen.clear()
     pump_commands(io.StringIO('{"cmd": "quit"}\n{"cmd": "show", "route": "/late"}\n'), seen.append, lambda: seen.append("quit"))
     assert seen == ["quit"]
@@ -130,22 +145,51 @@ def test_launcher_reuses_running_window_respawns_dead_one_and_reports_failure(tm
 
 def test_window_command_uses_internal_window_flag_when_frozen(tmp_path):
     paths = AppPaths.for_roots(config_root=tmp_path / "c", data_root=tmp_path / "d", runtime_dir=tmp_path / "r")
-    assert window_command(paths, "https://127.0.0.1:17945", "/setup", frozen=False, executable="/py") == [
+    assert window_command(paths, "https://127.0.0.1:17945", "/setup", theme="dark", frozen=False, executable="/py") == [
         "/py", "-m", "_window", "--url", "https://127.0.0.1:17945/setup", "--cert", str(paths.cert),
-        "--title", APP_DISPLAY_NAME,
+        "--title", APP_DISPLAY_NAME, "--theme", "dark",
     ]
     assert window_command(paths, "https://127.0.0.1:17945", "/setup", frozen=True,
                           executable="/app/ollama-voice-input") == [
         "/app/ollama-voice-input", INTERNAL_WINDOW_FLAG, "--url", "https://127.0.0.1:17945/setup",
-        "--cert", str(paths.cert), "--title", APP_DISPLAY_NAME,
+        "--cert", str(paths.cert), "--title", APP_DISPLAY_NAME, "--theme", "system",
     ]
+
+
+def test_launcher_passes_theme_and_sync_theme_writes_stdin(tmp_path):
+    paths = AppPaths.for_roots(config_root=tmp_path / "c", data_root=tmp_path / "d", runtime_dir=tmp_path / "r")
+    spawned: list = []
+
+    def spawn(argv, *, cwd, env, log_path, stdin_pipe):
+        del cwd, env, log_path, stdin_pipe
+        spawned.append((argv, FakeHandle(200 + len(spawned))))
+        return spawned[-1][1]
+
+    window = MainWindow(
+        paths=paths,
+        origin="https://127.0.0.1:18945",
+        environ={},
+        on_failed=lambda _m: None,
+        spawn=spawn,
+        get_theme=lambda: "dark",
+        theme_resolver=lambda pref: "dark" if pref in ("dark", "system") else "light",
+    )
+    assert window.sync_theme("dark") is False  # 未开窗时静默无操作
+    window.show("/")
+    assert "--theme" in spawned[0][0] and spawned[0][0][spawned[0][0].index("--theme") + 1] == "dark"
+    assert window.sync_theme("light") is True
+    assert window.sync_theme("system") is True
+    assert spawned[0][1].stdin.getvalue() == encode(SetTheme("light", "light")) + encode(SetTheme("system", "dark"))
+    spawned[0][1].code = 0
+    window.close()
 
 
 # ---------------------------------------------------------------- pywebview_host (Windows WebView2 & macOS)
 class _FakeEventSlot:
-    def __init__(self, on_add=None) -> None:
+    def __init__(self, on_add=None, on_sub=None) -> None:
         self.handlers: list = []
         self._on_add = on_add
+        self._on_sub = on_sub
 
     def __iadd__(self, handler):
         self.handlers.append(handler)
@@ -153,14 +197,56 @@ class _FakeEventSlot:
             self._on_add(handler)
         return self
 
-    def fire(self, *args) -> None:
+    def __isub__(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+        if self._on_sub is not None:
+            self._on_sub(handler)
+        return self
+
+    def fire(self, *args):
+        results = []
         for handler in list(self.handlers):
-            handler(*args)
+            results.append(handler(*args))
+        return results
 
 
 class _FakeCertAction:
     AlwaysAllow = "ALWAYS_ALLOW"
     Cancel = "CANCEL"
+
+
+class _FakePreferredColorScheme:
+    Auto = "AUTO"
+    Light = "LIGHT"
+    Dark = "DARK"
+
+
+class _FakeDrawingColor:
+    @staticmethod
+    def FromArgb(a: int, r: int, g: int, b: int):
+        return (a, r, g, b)
+
+
+class _FakeFormWindowState:
+    Normal = 0
+    Minimized = 1
+    Maximized = 2
+
+
+class _FakeCoreProfile:
+    def __init__(self, timeline: list[tuple]) -> None:
+        self._timeline = timeline
+        self._scheme = None
+
+    @property
+    def PreferredColorScheme(self):
+        return self._scheme
+
+    @PreferredColorScheme.setter
+    def PreferredColorScheme(self, value) -> None:
+        self._scheme = value
+        self._timeline.append(("set_preferred_color_scheme", value))
 
 
 class _FakeCoreSettings:
@@ -183,8 +269,12 @@ class _FakeCoreWebView2:
     def __init__(self, timeline: list[tuple]) -> None:
         self.timeline = timeline
         self.Settings = _FakeCoreSettings(timeline)
+        self.Profile = _FakeCoreProfile(timeline)
         self.ServerCertificateErrorDetected = _FakeEventSlot(
             on_add=lambda _h: timeline.append(("bind_cert_handler",))
+        )
+        self.NavigationStarting = _FakeEventSlot(
+            on_add=lambda _h: timeline.append(("bind_nav_starting",))
         )
         self.NavigationCompleted = _FakeEventSlot(
             on_add=lambda _h: timeline.append(("bind_nav_completed",))
@@ -200,19 +290,23 @@ class _FakeCoreWebView2:
 class _FakeWebView2Control:
     def __init__(self, timeline: list[tuple], *, initial_core=None) -> None:
         self.CoreWebView2 = initial_core
+        self.DefaultBackgroundColor = None
         self.CoreWebView2InitializationCompleted = _FakeEventSlot(
             on_add=lambda _h: timeline.append(("bind_init_completed",))
         )
 
 
 class _FakeWinForm:
-    def __init__(self, wv: _FakeWebView2Control, timeline: list[tuple], *, invoke_required: bool = False) -> None:
+    def __init__(self, wv: _FakeWebView2Control, timeline: list[tuple], *, invoke_required: bool = False, handle: int = 4242) -> None:
         self.webview = wv
         self.timeline = timeline
         self.InvokeRequired = invoke_required
         self.IsDisposed = False
         self.Disposing = False
         self.Icon = None
+        self.BackColor = None
+        self.Handle = handle
+        self.WindowState = _FakeFormWindowState.Normal
         self.invoked_delegates: list = []
 
     def Invoke(self, delegate) -> None:
@@ -220,14 +314,28 @@ class _FakeWinForm:
         self.invoked_delegates.append(delegate)
         delegate()
 
+    def Activate(self) -> None:
+        self.timeline.append(("activate",))
+
 
 class _FakeWindowEvents:
     def __init__(self) -> None:
         self.before_show = _FakeEventSlot()
+        self.closing = _FakeEventSlot()
+        self.loaded = _FakeEventSlot()
 
 
 class _FakePyWebViewWindow:
-    def __init__(self, title: str, url: str | None, html: str | None, native, timeline: list[tuple]) -> None:
+    def __init__(
+        self,
+        title: str,
+        url: str | None,
+        html: str | None,
+        native,
+        timeline: list[tuple],
+        *,
+        eval_result=True,
+    ) -> None:
         self.title = title
         self.url = url
         self.html = html
@@ -235,12 +343,28 @@ class _FakePyWebViewWindow:
         self.timeline = timeline
         self.events = _FakeWindowEvents()
         self.destroyed = False
+        self.hidden = True
+        self._eval_result = eval_result
+        self.eval_scripts: list[str] = []
 
     def load_url(self, url: str) -> None:
         self.timeline.append(("load_url", url))
 
+    def evaluate_js(self, script: str):
+        self.eval_scripts.append(script)
+        self.timeline.append(("evaluate_js", script))
+        return self._eval_result
+
     def show(self) -> None:
+        self.hidden = False
         self.timeline.append(("show",))
+
+    def hide(self) -> None:
+        self.hidden = True
+        self.timeline.append(("hide",))
+
+    def restore(self) -> None:
+        self.timeline.append(("restore",))
 
     def destroy(self) -> None:
         self.destroyed = True
@@ -248,10 +372,11 @@ class _FakePyWebViewWindow:
 
 
 class _FakePyWebViewModule:
-    def __init__(self, native_factory, timeline: list[tuple], on_start) -> None:
+    def __init__(self, native_factory, timeline: list[tuple], on_start, *, eval_result=True) -> None:
         self._native_factory = native_factory
         self.timeline = timeline
         self._on_start = on_start
+        self._eval_result = eval_result
         self.settings: dict[str, object] = {}
         self.created: list[dict] = []
         self.start_calls: list[dict] = []
@@ -266,6 +391,8 @@ class _FakePyWebViewModule:
         width: int = 0,
         height: int = 0,
         text_select: bool = False,
+        hidden: bool = False,
+        background_color: str | None = None,
     ):
         self.created.append(
             {
@@ -275,9 +402,18 @@ class _FakePyWebViewModule:
                 "width": width,
                 "height": height,
                 "text_select": text_select,
+                "hidden": hidden,
+                "background_color": background_color,
             }
         )
-        self.window = _FakePyWebViewWindow(title, url, html, self._native_factory(), self.timeline)
+        self.window = _FakePyWebViewWindow(
+            title,
+            url,
+            html,
+            self._native_factory(),
+            self.timeline,
+            eval_result=self._eval_result,
+        )
         return self.window
 
     def start(self, func, **kwargs) -> None:
@@ -428,7 +564,7 @@ def test_pywebview_windows_defers_navigation_binds_cert_first_and_sets_icon_and_
         _wait_until(lambda: win.destroyed)
 
     mod = _FakePyWebViewModule(lambda: form, timeline, on_start)
-    args = argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path))
+    args = argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path), theme="light")
     rc = pywebview_host.run(
         args,
         webview_mod=mod,
@@ -436,14 +572,28 @@ def test_pywebview_windows_defers_navigation_binds_cert_first_and_sets_icon_and_
         resources_dir=res_dir,
         stdin=_QueueStream(),
         set_aumid=lambda aid: (aumids.append(aid) or True),
+        apply_titlebar=lambda _hwnd, **_kw: True,
+        theme_resolver=lambda pref: "dark" if pref == "dark" else "light",
         cert_action_cls=_FakeCertAction,
         drawing_icon_cls=_FakeDrawingIcon,
+        drawing_color_cls=_FakeDrawingColor,
+        preferred_color_scheme_cls=_FakePreferredColorScheme,
+        reveal_timeout_s=0,
     )
     assert rc == 0
     assert aumids == [APP_USER_MODEL_ID]
     assert mod.settings.get("OPEN_EXTERNAL_LINKS_IN_BROWSER") is True
     assert mod.created == [
-        {"title": APP_DISPLAY_NAME, "url": None, "html": "", "width": 1180, "height": 820, "text_select": True}
+        {
+            "title": APP_DISPLAY_NAME,
+            "url": None,
+            "html": "",
+            "width": 1180,
+            "height": 820,
+            "text_select": True,
+            "hidden": True,
+            "background_color": THEME_BG_LIGHT_HEX,
+        }
     ]
     assert mod.start_calls == [{"icon": str(ico_path)}]
     assert icon_instances == [str(ico_path)] and isinstance(form.Icon, _FakeDrawingIcon)
@@ -552,6 +702,8 @@ def test_pywebview_macos_untouched_and_missing_backend_and_no_ignore_ssl(tmp_pat
         resources_dir=tmp_path,
         stdin=io.StringIO('{"cmd": "quit"}\n'),
         set_aumid=lambda aid: (aumids.append(aid) or True),
+        theme_resolver=lambda _pref: "light",
+        reveal_timeout_s=0,
     )
     assert rc == 0 and aumids == []
     assert mod.settings.get("OPEN_EXTERNAL_LINKS_IN_BROWSER") is True
@@ -563,6 +715,8 @@ def test_pywebview_macos_untouched_and_missing_backend_and_no_ignore_ssl(tmp_pat
             "width": 1180,
             "height": 820,
             "text_select": True,
+            "hidden": True,
+            "background_color": THEME_BG_LIGHT_HEX,
         }
     ]
     assert mod.start_calls == [{}]  # macOS 不传 icon
@@ -824,3 +978,358 @@ def test_external_links_policy_and_webkit_gtk_signal_wiring(monkeypatch):
     assert webkit_gtk.run(argparse.Namespace(url=origin, cert="c.pem", title="t")) == 0
     assert "decide-policy" in run_signals and "create" in run_signals
     assert run_signals.index("decide-policy") < run_signals.index("load_uri")
+
+
+def test_pywebview_windows_b3_zero_flash_hide_keepalive_spa_nav_and_live_theme(tmp_path, capsys):
+    """闭合 B3（Windows）：hidden=True+底色+DWM 标题栏、NavigationId 首帧就绪显窗、超时兜底、关闭隐藏保活、最小化恢复、免重载 SPA 导航、SetTheme 与 SystemEvents 实时跟随与退场解绑。"""
+    import argparse
+    import queue
+
+    cert_path, _der, _pem = _write_fake_cert(tmp_path)
+    timeline: list[tuple] = []
+    titlebar_calls: list[tuple[int, bool]] = []
+    sys_theme = {"value": "dark"}
+
+    class _FakeSystemEvents:
+        UserPreferenceChanged = _FakeEventSlot(
+            on_add=lambda _h: timeline.append(("bind_sys_events",)),
+            on_sub=lambda _h: timeline.append(("unbind_sys_events",)),
+        )
+
+    wv = _FakeWebView2Control(timeline, initial_core=None)
+    form = _FakeWinForm(wv, timeline, invoke_required=False, handle=9001)
+    core = _FakeCoreWebView2(timeline)
+    stdin_q: queue.Queue[str] = queue.Queue()
+
+    class _QStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = stdin_q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_start(win: _FakePyWebViewWindow, started_cb) -> None:
+        win.events.before_show.fire(win)
+        started_cb()
+        # 1) Core 初始化完成但尚未 NavigationCompleted → 保持隐藏，已应用暗色底色与 DWM 暗色标题栏
+        wv.CoreWebView2 = core
+        wv.CoreWebView2InitializationCompleted.fire(wv, type("E", (), {"IsSuccess": True})())
+        assert win.hidden is True
+        assert form.BackColor == (255, 0x0D, 0x11, 0x17)
+        assert wv.DefaultBackgroundColor == (255, 0x0D, 0x11, 0x17)
+        assert (9001, True) in titlebar_calls
+        assert core.Profile.PreferredColorScheme == _FakePreferredColorScheme.Auto
+
+        # 2) 首帧完成前收到 Show("/setup") 排队，不提前显窗，不调用 load_url
+        stdin_q.put('{"cmd": "show", "route": "/setup"}\n')
+        time.sleep(0.05)
+        assert win.hidden is True and not any(ev[0] == "load_url" for ev in timeline)
+
+        # 3) NavigationStarting 绑定 nav_id=7；忽略无关 nav_id=99 与失败 IsSuccess=False，仅 nav_id=7 成功才显窗并消费排队路由
+        core.NavigationStarting.handlers[0](core, type("S", (), {"Uri": "https://127.0.0.1:17945/", "NavigationId": 7})())
+        nav_done = core.NavigationCompleted.handlers[0]
+        nav_done(core, type("N", (), {"IsSuccess": False, "WebErrorStatus": "Timeout", "NavigationId": 7})())
+        assert win.hidden is True
+        nav_done(core, type("N", (), {"IsSuccess": True, "WebErrorStatus": "Unknown", "NavigationId": 99})())
+        assert win.hidden is True
+        nav_done(core, type("N", (), {"IsSuccess": True, "WebErrorStatus": "Unknown", "NavigationId": 7})())
+        assert win.hidden is False
+        assert any("__v3Navigate(\"/setup\")" in s for s in win.eval_scripts)
+        assert not any(ev[0] == "load_url" for ev in timeline)
+
+        # 4) 用户点关闭按钮（closing 事件）→ 拦截转为 hide() 保活，绝不 destroy
+        results = win.events.closing.fire(win)
+        assert results == [False] and win.hidden is True and win.destroyed is False
+
+        # 5) 窗口被最小化后从托盘重开 "/" → 先恢复 Normal + show + Activate + SPA evaluate_js（零 load_url 重载！）
+        form.WindowState = _FakeFormWindowState.Minimized
+        stdin_q.put('{"cmd": "show", "route": "/"}\n')
+        _wait_until(lambda: not win.hidden and form.WindowState == _FakeFormWindowState.Normal)
+        assert ("activate",) in timeline
+        assert any('__v3Navigate("/")' in s for s in win.eval_scripts)
+        assert not any(ev[0] == "load_url" for ev in timeline)
+
+        # 6) 系统主题切换（system 模式下收到 SystemEvents.UserPreferenceChanged）→ 实时刷新标题栏与底色
+        sys_theme["value"] = "light"
+        _FakeSystemEvents.UserPreferenceChanged.fire(None, None)
+        assert form.BackColor == (255, 0xF4, 0xF6, 0xFA)
+        assert wv.DefaultBackgroundColor == (255, 0xF4, 0xF6, 0xFA)
+        assert titlebar_calls[-1] == (9001, False)
+
+        # 7) 收到 SetTheme("dark", "dark") → 实时切暗色并锁定，后续系统主题事件不再覆盖
+        stdin_q.put('{"cmd": "theme", "theme": "dark", "effective": "dark"}\n')
+        _wait_until(lambda: titlebar_calls[-1] == (9001, True))
+        assert core.Profile.PreferredColorScheme == _FakePreferredColorScheme.Dark
+        assert any('__v3ApplyTheme("dark","dark")' in s for s in win.eval_scripts)
+        _FakeSystemEvents.UserPreferenceChanged.fire(None, None)
+        assert titlebar_calls[-1] == (9001, True)  # 手动 dark 不被系统事件覆盖
+
+        # 8) 收到 Quit → 真正销毁并解绑 SystemEvents 防内存泄漏
+        stdin_q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed)
+
+    mod = _FakePyWebViewModule(lambda: form, timeline, on_start)
+    args = argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path), theme="system")
+    rc = pywebview_host.run(
+        args,
+        webview_mod=mod,
+        platform="win32",
+        resources_dir=tmp_path,
+        stdin=_QStream(),
+        set_aumid=lambda _a: True,
+        apply_titlebar=lambda hwnd, *, dark: (titlebar_calls.append((hwnd, dark)) or True),
+        theme_resolver=lambda pref: sys_theme["value"] if pref == "system" else pref,
+        cert_action_cls=_FakeCertAction,
+        drawing_color_cls=_FakeDrawingColor,
+        preferred_color_scheme_cls=_FakePreferredColorScheme,
+        system_events_cls=_FakeSystemEvents,
+        window_state_cls=_FakeFormWindowState,
+        reveal_timeout_s=0,
+    )
+    assert rc == 0
+    assert mod.created[0]["hidden"] is True and mod.created[0]["background_color"] == THEME_BG_DARK_HEX
+    assert _FakeSystemEvents.UserPreferenceChanged.handlers == []  # 退场已解绑防泄漏
+    assert ("unbind_sys_events",) in timeline
+
+    # 9) 首帧超时兜底：不触发 NavigationCompleted 时超时记录 stderr 并以匹配主题底色显窗
+    t_to: list[tuple] = []
+    core_to = _FakeCoreWebView2(t_to)
+    wv_to = _FakeWebView2Control(t_to, initial_core=core_to)
+    form_to = _FakeWinForm(wv_to, t_to, invoke_required=False, handle=9002)
+    q_to: queue.Queue[str] = queue.Queue()
+
+    class _ToStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = q_to.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_start_timeout(win: _FakePyWebViewWindow, started_cb) -> None:
+        win.events.before_show.fire(win)
+        started_cb()
+        _wait_until(lambda: not win.hidden, timeout_s=2.0)
+        q_to.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed, timeout_s=2.0)
+
+    mod_to = _FakePyWebViewModule(lambda: form_to, t_to, on_start_timeout)
+    rc_to = pywebview_host.run(
+        args,
+        webview_mod=mod_to,
+        platform="win32",
+        resources_dir=tmp_path,
+        stdin=_ToStream(),
+        set_aumid=lambda _a: True,
+        apply_titlebar=lambda _h, **_kw: True,
+        theme_resolver=lambda _p: "dark",
+        cert_action_cls=_FakeCertAction,
+        drawing_color_cls=_FakeDrawingColor,
+        preferred_color_scheme_cls=_FakePreferredColorScheme,
+        reveal_timeout_s=0.05,
+    )
+    assert rc_to == 0 and ("show",) in t_to
+    assert "首帧等待超时" in capsys.readouterr().err
+
+
+def test_pywebview_macos_and_webkit_gtk_b3_theme_hide_keepalive_and_spa_nav(tmp_path, monkeypatch):
+    """闭合 B3（macOS + Linux GTK）：主题同步、关闭隐藏保活、免重载 SPA 导航、SetTheme 实时生效。"""
+    import argparse
+    import importlib
+    import queue
+    import types
+
+    cert_path, _der, _pem = _write_fake_cert(tmp_path)
+
+    # 1) macOS：NSWindow.setAppearance_ + closing 隐藏保活 + loaded 显窗 + SPA evaluate_js 免重载
+    appearances: list[object] = []
+
+    class _FakeNSWindow:
+        def setAppearance_(self, val) -> None:
+            appearances.append(val)
+
+    fake_appkit = types.SimpleNamespace(
+        NSAppearance=types.SimpleNamespace(appearanceNamed_=lambda name: f"APPEARANCE:{name}")
+    )
+    mac_timeline: list[tuple] = []
+    mac_q: queue.Queue[str] = queue.Queue()
+
+    class _MacStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = mac_q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_mac_start(win: _FakePyWebViewWindow, started_cb) -> None:
+        started_cb()
+        assert win.hidden is True
+        win.events.loaded.fire(win)
+        assert win.hidden is False
+        assert win.events.closing.fire(win) == [False] and win.hidden is True and not win.destroyed
+        mac_q.put('{"cmd": "show", "route": "/setup"}\n')
+        _wait_until(lambda: not win.hidden)
+        assert any('__v3Navigate("/setup")' in s for s in win.eval_scripts)
+        assert not any(ev[0] == "load_url" for ev in mac_timeline)
+        mac_q.put('{"cmd": "theme", "theme": "light", "effective": "light"}\n')
+        _wait_until(lambda: "APPEARANCE:NSAppearanceNameAqua" in appearances)
+        mac_q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed)
+
+    mod_mac = _FakePyWebViewModule(lambda: _FakeNSWindow(), mac_timeline, on_mac_start)
+    rc_mac = pywebview_host.run(
+        argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path), theme="dark"),
+        webview_mod=mod_mac,
+        platform="darwin",
+        resources_dir=tmp_path,
+        stdin=_MacStream(),
+        theme_resolver=lambda pref: "dark" if pref == "dark" else "light",
+        appkit_mod=fake_appkit,
+        reveal_timeout_s=0,
+    )
+    assert rc_mac == 0
+    assert "APPEARANCE:NSAppearanceNameDarkAqua" in appearances
+    assert "APPEARANCE:NSAppearanceNameAqua" in appearances
+
+    # 2) Linux WebKit2GTK：GTK 暗色属性 + Gdk.RGBA 底色 + delete-event 隐藏保活 + evaluate_javascript 免重载 + SetTheme
+    gtk_props: list[tuple[str, object]] = []
+    bg_colors: list[str] = []
+    js_calls: list[str] = []
+    uri_loads: list[str] = []
+    win_ops: list[str] = []
+    win_signals: dict[str, object] = {}
+    view_signals: dict[str, object] = {}
+
+    class _FakeRGBA:
+        def __init__(self) -> None:
+            self.spec = ""
+
+        def parse(self, spec: str) -> None:
+            self.spec = spec
+
+    class _FakeGtkSettings:
+        def set_property(self, key: str, val: object) -> None:
+            gtk_props.append((key, val))
+
+    class _FakeWebView:
+        def connect(self, sig: str, cb) -> None:
+            view_signals[sig] = cb
+
+        def set_background_color(self, rgba) -> None:
+            bg_colors.append(rgba.spec)
+
+        def load_uri(self, uri: str) -> None:
+            uri_loads.append(uri)
+
+        def evaluate_javascript(self, script: str, *_args) -> None:
+            js_calls.append(script)
+
+    class _FakeGtkWindow:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        def set_default_size(self, _w, _h) -> None:
+            pass
+
+        def add(self, _v) -> None:
+            pass
+
+        def connect(self, sig: str, cb) -> None:
+            win_signals[sig] = cb
+
+        def show_all(self) -> None:
+            win_ops.append("show_all")
+
+        def hide(self) -> None:
+            win_ops.append("hide")
+
+        def present(self) -> None:
+            win_ops.append("present")
+
+        def destroy(self) -> None:
+            win_ops.append("destroy")
+
+    class _PolicyType:
+        NAVIGATION_ACTION = 0
+        NEW_WINDOW_ACTION = 1
+
+    fake_webkit = types.SimpleNamespace(
+        PolicyDecisionType=_PolicyType,
+        CacheModel=types.SimpleNamespace(DOCUMENT_VIEWER=0),
+        LoadEvent=types.SimpleNamespace(FINISHED=3),
+        WebContext=types.SimpleNamespace(
+            get_default=lambda: types.SimpleNamespace(
+                set_cache_model=lambda _m: None,
+                clear_cache=lambda: None,
+                allow_tls_certificate_for_host=lambda _c, _h: None,
+            )
+        ),
+        WebView=types.SimpleNamespace(new_with_context=lambda _c: _FakeWebView()),
+    )
+    gtk_q: queue.Queue[str] = queue.Queue()
+
+    class _GtkStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = gtk_q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def fake_gtk_main() -> None:
+        # 首次加载完成 → 触发 delete-event 转为 hide 保活 → 再收 show("/setup") 走 JS 免重载 → SetTheme 切亮色 → Quit 真销毁
+        view_signals["load-changed"](None, 3)
+        assert win_signals["delete-event"](None, None) is True  # 拦截关闭
+        assert "hide" in win_ops and "destroy" not in win_ops
+        gtk_q.put('{"cmd": "show", "route": "/setup"}\n')
+        gtk_q.put('{"cmd": "theme", "theme": "light", "effective": "light"}\n')
+        gtk_q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: "destroy" in win_ops)
+
+    fake_gtk = types.SimpleNamespace(
+        Settings=types.SimpleNamespace(get_default=lambda: _FakeGtkSettings()),
+        Window=_FakeGtkWindow,
+        main=fake_gtk_main,
+        main_quit=lambda: None,
+    )
+    fake_gdk = types.SimpleNamespace(RGBA=_FakeRGBA)
+    fake_repo = types.SimpleNamespace(
+        Gdk=fake_gdk,
+        Gio=types.SimpleNamespace(TlsCertificate=types.SimpleNamespace(new_from_file=lambda _p: object())),
+        GLib=types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a)),
+        Gtk=fake_gtk,
+        WebKit2=fake_webkit,
+    )
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda *_a: None  # type: ignore[attr-defined]
+    fake_gi.repository = fake_repo  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+    monkeypatch.delitem(sys.modules, "_window.webkit_gtk", raising=False)
+    webkit_gtk = importlib.import_module("_window.webkit_gtk")
+
+    rc_gtk = webkit_gtk.run(
+        argparse.Namespace(url="https://127.0.0.1:17945/", cert=str(cert_path), title="t", theme="dark"),
+        stdin=_GtkStream(),
+        theme_resolver=lambda pref: "dark" if pref == "dark" else "light",
+    )
+    assert rc_gtk == 0
+    assert gtk_props == [
+        ("gtk-application-prefer-dark-theme", True),
+        ("gtk-application-prefer-dark-theme", False),
+    ]
+    assert bg_colors == [THEME_BG_DARK_HEX, THEME_BG_LIGHT_HEX]
+    assert uri_loads == ["https://127.0.0.1:17945/"]  # 仅首次加载，托盘重开零重载
+    assert any('__v3Navigate("/setup")' in s for s in js_calls)
+    assert any('__v3ApplyTheme("light", "light")' in s for s in js_calls)
+    assert "present" in win_ops and "destroy" in win_ops

@@ -172,7 +172,6 @@ class DesktopApi:
         lang_pair: str | None = None,
         source_lang: str | None = None,
         target_lang: str | None = None,
-        lang: str | None = None,
     ) -> dict[str, Any]:
         data: dict[str, str] = {"mode": mode}
         if lang_pair:
@@ -181,8 +180,6 @@ class DesktopApi:
             data["source_lang"] = source_lang
         if target_lang:
             data["target_lang"] = target_lang
-        if lang:
-            data["lang"] = lang
         files = {"image": ("capture.png", png_bytes, "image/png")}
         return _check(
             self._client.post(

@@ -942,68 +942,6 @@
         ]
       }
     },
-    "/api/v1/ocr/preview": {
-      "post": {
-        "tags": [
-          "capabilities"
-        ],
-        "summary": "Ocr Preview",
-        "description": "只接受单个图片文件；限制按整个请求体累计字节。",
-        "operationId": "ocr_preview_api_v1_ocr_preview_post",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_ocr_preview_api_v1_ocr_preview_post"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OcrPreprocessPreviewResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "鉴权失败：非本机、对端不是允许的局域网、token 无效、Host/Origin 不可信。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "请求体超过该路径的累计字节上限（缺 Content-Length 时同样生效）。",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        },
-        "security": []
-      }
-    },
     "/api/v1/ocr-translate": {
       "post": {
         "tags": [
@@ -1648,6 +1586,49 @@
         "security": []
       }
     },
+    "/api/setup/nmt/download": {
+      "post": {
+        "tags": [
+          "setup"
+        ],
+        "summary": "Setup Nmt Download",
+        "description": "独立下载并校验本地截屏翻译模型（Argos en_zh / zh_en）；下载中再次请求复用当前任务。",
+        "operationId": "setup_nmt_download_api_setup_nmt_download_post",
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupTask"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "鉴权失败：非本机、对端不是允许的局域网、token 无效、Host/Origin 不可信。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求体超过该路径的累计字节上限（缺 Content-Length 时同样生效）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
     "/api/v1/lan-access": {
       "get": {
         "tags": [
@@ -2222,6 +2203,7 @@
               {
                 "type": "string",
                 "enum": [
+                  "system",
                   "light",
                   "dark"
                 ]
@@ -2258,20 +2240,6 @@
               }
             ],
             "title": "Log Max Lines"
-          },
-          "ocr_preprocess_presets": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/OcrPreprocessPreset"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ocr Preprocess Presets"
           }
         },
         "additionalProperties": false,
@@ -2328,11 +2296,12 @@
           "ui_theme": {
             "type": "string",
             "enum": [
+              "system",
               "light",
               "dark"
             ],
             "title": "Ui Theme",
-            "default": "light"
+            "default": "system"
           },
           "audio_input_device": {
             "type": "string",
@@ -2348,21 +2317,6 @@
             ],
             "title": "Log Max Lines",
             "default": 2000
-          },
-          "ocr_preprocess_presets": {
-            "items": {
-              "$ref": "#/components/schemas/OcrPreprocessPreset"
-            },
-            "type": "array",
-            "title": "Ocr Preprocess Presets"
-          },
-          "ocr_preprocess_starter_templates": {
-            "items": {
-              "$ref": "#/components/schemas/OcrPreprocessStarterTemplate"
-            },
-            "type": "array",
-            "title": "Ocr Preprocess Starter Templates",
-            "description": "内置起步参考模板（只读，唯一定义源）"
           },
           "ollama_model": {
             "type": "string",
@@ -2599,17 +2553,6 @@
             ],
             "title": "Target Lang"
           },
-          "lang": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Lang"
-          },
           "image": {
             "anyOf": [
               {
@@ -2625,35 +2568,6 @@
         },
         "type": "object",
         "title": "Body_ocr_inplace_api_v1_ocr_inplace_post"
-      },
-      "Body_ocr_preview_api_v1_ocr_preview_post": {
-        "properties": {
-          "preprocess_params": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Preprocess Params"
-          },
-          "image": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "binary"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Image"
-          }
-        },
-        "type": "object",
-        "title": "Body_ocr_preview_api_v1_ocr_preview_post"
       },
       "Body_ocr_translate_api_v1_ocr_translate_post": {
         "properties": {
@@ -2687,28 +2601,6 @@
               }
             ],
             "title": "Target Lang"
-          },
-          "lang": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Lang"
-          },
-          "preprocess_params": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Preprocess Params"
           },
           "image": {
             "anyOf": [
@@ -2981,7 +2873,6 @@
           "polish_failed",
           "translate_failed",
           "ocr_failed",
-          "ocr_language_missing",
           "history_io",
           "jobs_io",
           "delivery_failed",
@@ -3154,7 +3045,7 @@
           "steps"
         ],
         "title": "InstallAllStatus",
-        "description": "POST /api/setup/install-all 的响应与 SetupCheckResponse.install_all：恒为五步、固定顺序。\n\n再次 POST = 从第一步重新判定（已具备的步 skipped），失败那步重新执行；运行中再次 POST 原样返回当前状态。"
+        "description": "POST /api/setup/install-all 的响应与 SetupCheckResponse.install_all：恒为六步、固定顺序。\n\n再次 POST = 从第一步重新判定（已具备的步 skipped），失败那步重新执行；运行中再次 POST 原样返回当前状态。"
       },
       "InstallStep": {
         "properties": {
@@ -3202,6 +3093,7 @@
       "InstallStepKind": {
         "type": "string",
         "enum": [
+          "nmt_download",
           "ollama_install",
           "wait_ollama",
           "ollama_pull",
@@ -3209,7 +3101,7 @@
           "asr_download"
         ],
         "title": "InstallStepKind",
-        "description": "一键装齐的五步，固定顺序。wait_ollama 不是任务：等看护层把 Ollama 报为 running。"
+        "description": "一键装齐的六步，固定顺序。nmt_download 置首；wait_ollama 不是任务，等看护层把 Ollama 报为 running。"
       },
       "InstallStepState": {
         "type": "string",
@@ -3804,9 +3696,23 @@
         ],
         "title": "LogSourceListResponse"
       },
-      "OcrAttemptSummary": {
+      "NmtSetupStatus": {
         "properties": {
-          "preset_id": {
+          "status": {
+            "$ref": "#/components/schemas/SetupComponentState"
+          },
+          "models_present": {
+            "type": "boolean",
+            "title": "Models Present"
+          },
+          "missing_pairs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Pairs"
+          },
+          "size_label": {
             "anyOf": [
               {
                 "type": "string"
@@ -3815,69 +3721,32 @@
                 "type": "null"
               }
             ],
-            "title": "Preset Id"
+            "title": "Size Label"
           },
-          "label": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Label"
-          },
-          "rank": {
+          "progress": {
             "anyOf": [
               {
-                "type": "integer",
-                "maximum": 3.0,
-                "minimum": 1.0
+                "$ref": "#/components/schemas/SetupProgress"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Rank"
+            ]
           },
-          "confidence": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 0.0,
-            "title": "Confidence"
-          },
-          "score": {
-            "type": "number",
-            "maximum": 100.0,
-            "minimum": 0.0,
-            "title": "Score"
-          },
-          "valid_chars": {
-            "type": "integer",
-            "minimum": 0.0,
-            "title": "Valid Chars"
-          },
-          "accepted": {
-            "type": "boolean",
-            "title": "Accepted",
-            "default": false
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "label",
-          "confidence",
-          "score",
-          "valid_chars"
+          "status",
+          "models_present"
         ],
-        "title": "OcrAttemptSummary",
-        "description": "顺序早停链路中的单次识别尝试摘要。"
-      },
-      "OcrBinarizeMode": {
-        "type": "string",
-        "enum": [
-          "off",
-          "otsu",
-          "manual"
-        ],
-        "title": "OcrBinarizeMode",
-        "description": "OCR 高对比预处理二值化模式。"
+        "title": "NmtSetupStatus",
+        "description": "本地轻量截屏翻译 NMT 模型（Argos en_zh / zh_en）安装状态。"
       },
       "OcrInplaceResponse": {
         "properties": {
@@ -3957,16 +3826,6 @@
             },
             "type": "array",
             "title": "Blocks"
-          },
-          "ocr_meta": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/OcrRunMeta"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "additionalProperties": false,
@@ -3980,303 +3839,6 @@
         ],
         "title": "OcrInplaceResponse",
         "description": "POST /api/v1/ocr-inplace 响应：同时携带整段文本与分块原位排版坐标。"
-      },
-      "OcrPreprocessParams": {
-        "properties": {
-          "invert": {
-            "type": "boolean",
-            "title": "Invert",
-            "default": false
-          },
-          "contrast": {
-            "type": "number",
-            "maximum": 3.0,
-            "minimum": 0.5,
-            "title": "Contrast",
-            "default": 1.0
-          },
-          "brightness": {
-            "type": "number",
-            "maximum": 2.0,
-            "minimum": 0.5,
-            "title": "Brightness",
-            "default": 1.0
-          },
-          "sharpen": {
-            "type": "number",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Sharpen",
-            "default": 0.0
-          },
-          "binarize_mode": {
-            "$ref": "#/components/schemas/OcrBinarizeMode",
-            "default": "off"
-          },
-          "threshold": {
-            "type": "integer",
-            "maximum": 255.0,
-            "minimum": 0.0,
-            "title": "Threshold",
-            "default": 128
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "title": "OcrPreprocessParams",
-        "description": "单套高对比预处理 5 项参数（预览接口、试识别草稿与持久化预设的唯一参数形状）。"
-      },
-      "OcrPreprocessPreset": {
-        "properties": {
-          "invert": {
-            "type": "boolean",
-            "title": "Invert",
-            "default": false
-          },
-          "contrast": {
-            "type": "number",
-            "maximum": 3.0,
-            "minimum": 0.5,
-            "title": "Contrast",
-            "default": 1.0
-          },
-          "brightness": {
-            "type": "number",
-            "maximum": 2.0,
-            "minimum": 0.5,
-            "title": "Brightness",
-            "default": 1.0
-          },
-          "sharpen": {
-            "type": "number",
-            "maximum": 3.0,
-            "minimum": 0.0,
-            "title": "Sharpen",
-            "default": 0.0
-          },
-          "binarize_mode": {
-            "$ref": "#/components/schemas/OcrBinarizeMode",
-            "default": "off"
-          },
-          "threshold": {
-            "type": "integer",
-            "maximum": 255.0,
-            "minimum": 0.0,
-            "title": "Threshold",
-            "default": 128
-          },
-          "id": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "Id"
-          },
-          "name": {
-            "type": "string",
-            "maxLength": 48,
-            "minLength": 1,
-            "title": "Name"
-          },
-          "enabled": {
-            "type": "boolean",
-            "title": "Enabled",
-            "default": false
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "id",
-          "name"
-        ],
-        "title": "OcrPreprocessPreset",
-        "description": "单条持久化全局 OCR 预处理预设（平铺结构，含唯一 id、名称、启用标记与 5 项参数）。"
-      },
-      "OcrPreprocessPreviewResponse": {
-        "properties": {
-          "ok": {
-            "type": "boolean",
-            "const": true,
-            "title": "Ok",
-            "default": true
-          },
-          "media_type": {
-            "type": "string",
-            "const": "image/png",
-            "title": "Media Type",
-            "default": "image/png"
-          },
-          "image_base64": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Image Base64"
-          },
-          "image_width": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Image Width"
-          },
-          "image_height": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Image Height"
-          },
-          "preview_width": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Preview Width"
-          },
-          "preview_height": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Preview Height"
-          },
-          "otsu_threshold": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 255.0,
-                "minimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Otsu Threshold"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "image_base64",
-          "image_width",
-          "image_height",
-          "preview_width",
-          "preview_height"
-        ],
-        "title": "OcrPreprocessPreviewResponse",
-        "description": "POST /api/v1/ocr/preview 响应：与正式 OCR 同源的预处理预览图（PNG Base64）及尺寸/阈值元数据。"
-      },
-      "OcrPreprocessStarterTemplate": {
-        "properties": {
-          "key": {
-            "type": "string",
-            "enum": [
-              "dark_invert",
-              "low_contrast",
-              "strong_binary"
-            ],
-            "title": "Key"
-          },
-          "label": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Label"
-          },
-          "suggested_name": {
-            "type": "string",
-            "maxLength": 48,
-            "minLength": 1,
-            "title": "Suggested Name"
-          },
-          "params": {
-            "$ref": "#/components/schemas/OcrPreprocessParams"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "key",
-          "label",
-          "suggested_name",
-          "params"
-        ],
-        "title": "OcrPreprocessStarterTemplate",
-        "description": "内置起步参考模板（只读，唯一定义源；前端不得复制第二份参数）。"
-      },
-      "OcrRunMeta": {
-        "properties": {
-          "run_mode": {
-            "$ref": "#/components/schemas/OcrRunMode"
-          },
-          "matched_preset_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Matched Preset Id"
-          },
-          "matched_preset_name": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Matched Preset Name"
-          },
-          "matched_rank": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 3.0,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Matched Rank"
-          },
-          "confidence": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 0.0,
-            "title": "Confidence"
-          },
-          "elapsed_ms": {
-            "type": "integer",
-            "minimum": 0.0,
-            "title": "Elapsed Ms"
-          },
-          "early_stopped": {
-            "type": "boolean",
-            "title": "Early Stopped",
-            "default": false
-          },
-          "fallback_to_original": {
-            "type": "boolean",
-            "title": "Fallback To Original",
-            "default": false
-          },
-          "attempts": {
-            "items": {
-              "$ref": "#/components/schemas/OcrAttemptSummary"
-            },
-            "type": "array",
-            "title": "Attempts"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "run_mode",
-          "matched_preset_name",
-          "confidence",
-          "elapsed_ms"
-        ],
-        "title": "OcrRunMeta",
-        "description": "OCR 识别命中摘要与执行链路元数据。"
-      },
-      "OcrRunMode": {
-        "type": "string",
-        "enum": [
-          "original",
-          "preset_chain",
-          "draft_params"
-        ],
-        "title": "OcrRunMode",
-        "description": "单次 OCR 识别实际采用的运行模式。"
       },
       "OcrTextBlock": {
         "properties": {
@@ -4387,7 +3949,7 @@
           "text"
         ],
         "title": "OcrTextLine",
-        "description": "一条可见文字行；坐标已还原放大倍数与留白。"
+        "description": "一条可见文字行；坐标为原图像素墨迹紧框。"
       },
       "OcrTranslateMode": {
         "type": "string",
@@ -4471,16 +4033,6 @@
               }
             ],
             "title": "Chunks"
-          },
-          "ocr_meta": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/OcrRunMeta"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "additionalProperties": false,
@@ -4841,7 +4393,7 @@
           "available"
         ],
         "title": "SetupCapability",
-        "description": "系统能力项（剪贴板、Wayland portal 截图/快捷键、X11 maim、OCR 语言等）。"
+        "description": "系统能力项（剪贴板、Wayland portal 截图/快捷键、RapidOCR 引擎、NMT 模型等）。"
       },
       "SetupCheckResponse": {
         "properties": {
@@ -4860,6 +4412,9 @@
           },
           "ollama": {
             "$ref": "#/components/schemas/OllamaSetupStatus"
+          },
+          "nmt": {
+            "$ref": "#/components/schemas/NmtSetupStatus"
           },
           "capabilities": {
             "items": {
@@ -4886,11 +4441,12 @@
           "session_type",
           "asr",
           "ollama",
+          "nmt",
           "capabilities",
           "install_all"
         ],
         "title": "SetupCheckResponse",
-        "description": "ok 只表示检查本身成功；组件是否就绪看 components / asr / ollama / capabilities。"
+        "description": "ok 只表示检查本身成功；组件是否就绪看 components / asr / ollama / nmt / capabilities。"
       },
       "SetupComponentState": {
         "type": "string",
@@ -4956,6 +4512,92 @@
         "additionalProperties": false,
         "type": "object",
         "title": "SetupProgress"
+      },
+      "SetupTask": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SetupTaskKind"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SetupTaskState"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetupProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "task_id",
+          "kind",
+          "state",
+          "started_at"
+        ],
+        "title": "SetupTask",
+        "description": "一次真实安装/下载作业（在独立 worker 进程里执行）。succeeded 只在动作真实完成并复查通过后出现。"
+      },
+      "SetupTaskKind": {
+        "type": "string",
+        "enum": [
+          "nmt_download",
+          "asr_download",
+          "asr_runtime_install",
+          "ollama_install",
+          "ollama_pull"
+        ],
+        "title": "SetupTaskKind",
+        "description": "安装任务种类（组件「启动」由看护层负责，不是任务）。"
+      },
+      "SetupTaskState": {
+        "type": "string",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "interrupted"
+        ],
+        "title": "SetupTaskState"
       },
       "SttResponse": {
         "properties": {
@@ -5368,8 +5010,9 @@
             "type": "boolean"
           },
           "ui_theme": {
-            "default": "light",
+            "default": "system",
             "enum": [
+              "system",
               "light",
               "dark"
             ],
@@ -5390,13 +5033,6 @@
             ],
             "title": "Log Max Lines",
             "type": "integer"
-          },
-          "ocr_preprocess_presets": {
-            "items": {
-              "$ref": "#/components/schemas/OcrPreprocessPreset"
-            },
-            "title": "Ocr Preprocess Presets",
-            "type": "array"
           },
           "vision_model": {
             "anyOf": [
@@ -5993,94 +5629,6 @@
           }
         ],
         "title": "SessionSSEEventEnvelope"
-      },
-      "SetupTask": {
-        "additionalProperties": false,
-        "description": "一次真实安装/下载作业（在独立 worker 进程里执行）。succeeded 只在动作真实完成并复查通过后出现。",
-        "properties": {
-          "task_id": {
-            "title": "Task Id",
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/SetupTaskKind"
-          },
-          "state": {
-            "$ref": "#/components/schemas/SetupTaskState"
-          },
-          "progress": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SetupProgress"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "message": {
-            "default": "",
-            "title": "Message",
-            "type": "string"
-          },
-          "error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ErrorCode"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "started_at": {
-            "title": "Started At",
-            "type": "string"
-          },
-          "finished_at": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Finished At"
-          }
-        },
-        "required": [
-          "task_id",
-          "kind",
-          "state",
-          "started_at"
-        ],
-        "title": "SetupTask",
-        "type": "object"
-      },
-      "SetupTaskKind": {
-        "description": "安装任务种类（组件「启动」由看护层负责，不是任务）。",
-        "enum": [
-          "asr_download",
-          "asr_runtime_install",
-          "ollama_install",
-          "ollama_pull"
-        ],
-        "title": "SetupTaskKind",
-        "type": "string"
-      },
-      "SetupTaskState": {
-        "enum": [
-          "running",
-          "succeeded",
-          "failed",
-          "interrupted"
-        ],
-        "title": "SetupTaskState",
-        "type": "string"
       },
       "SttRequest": {
         "additionalProperties": false,

@@ -144,7 +144,7 @@ def test_desktop_api_context_ocr_inplace_sse_and_no_proxy(monkeypatch):
         body2 = json.loads(transport.requests[-1].content.decode())
         assert body2 == {"language": "zh", "context": "PySide6, Qwen3-ASR"}
 
-        res = api.ocr_inplace(b"\x89PNG\r\n\x1a\nfake", mode="translate", lang_pair="zh-en", lang="chi_sim+eng")
+        res = api.ocr_inplace(b"\x89PNG\r\n\x1a\nfake", mode="translate", lang_pair="zh-en")
         assert res["text"] == "你好世界" and res["ocr_text"] == "Hello World"
         assert res["mode"] == "translate" and res["lang_pair"] == "zh-en" and res["direction_mode"] == "auto"
         assert len(res["blocks"]) == 1 and res["blocks"][0]["bbox"] == [10, 10, 120, 30]

@@ -1,7 +1,7 @@
 """运行日志脱敏、字节级反向尾读、安全清空、排障汇总与关于信息（逻辑层）。
 
 本模块为日志与关于能力的唯一纯逻辑来源，不依赖路由/业务层（`_v3`/`_desktop`）：
-- 精确 9 份规范日志白名单（runtime 5 份 + setup 4 份），拒绝未知文件名与符号链接；
+- 精确 10 份规范日志白名单（runtime 5 份 + setup 5 份），拒绝未知文件名与符号链接；
 - 64 KiB 反向块读上限 4 MiB，在 bytes 层裁去首半行后再按 UTF-8 解码与规整（去 NUL → 拆 \\n → 先去行尾 \\r → 折叠行内 \\r → 去 ANSI → 脱敏 → 分级）；
 - `strip_ansi` / `redact_log_line` / `classify_log_level` / `read_log_tail` 均单源定义供全局复用。
 """
@@ -64,6 +64,7 @@ CANONICAL_LOG_SOURCES: tuple[tuple[str, LogGroup], ...] = (
     ("window.log", LogGroup.runtime),
     ("asr.log", LogGroup.runtime),
     ("ollama.log", LogGroup.runtime),
+    ("setup-nmt_download.log", LogGroup.setup),
     ("setup-asr_runtime_install.log", LogGroup.setup),
     ("setup-ollama_install.log", LogGroup.setup),
     ("setup-ollama_pull.log", LogGroup.setup),

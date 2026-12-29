@@ -17,15 +17,16 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
 from _contracts import DEFAULT_OLLAMA_BASE_URL, ErrorCode, LogicError, SetupProgress
+from _nmt import NMT_MODEL_MANIFEST, NmtModelSpec, install_nmt_package, probe_nmt_models, validate_nmt_pair_dir
 from _platform.child_process import windows_subprocess_kwargs
-from _v3.release_download import download_verified, extract_archive, percent
+from _v3.release_download import download_verified, download_verified_sha256, extract_archive, percent
 from _v3.setup_probe import probe_asr_weights
 from _v3.setup_tasks import ProgressFn, SetupAction
 
@@ -446,5 +447,72 @@ def asr_download_action(
         if not probe.complete:
             raise LogicError(ErrorCode.dependency_failed, "下载进程结束但权重不完整: " + "、".join(probe.missing))
         return f"{repo_id} 已下载"
+
+    return download
+
+
+def nmt_download_cleanup(models_dir: Path) -> None:
+    """清理 NMT 模型下载残留临时文件与半成品解压目录（不碰已安装就绪的 en_zh / zh_en）。"""
+    if not models_dir.is_dir():
+        return
+    for item in models_dir.iterdir():
+        name = item.name
+        if name.startswith(".") and (".download" in name or ".staging-" in name or ".old-" in name):
+            _remove_existing_path(item)
+
+
+def nmt_download_action(
+    *,
+    models_dir: Path,
+    client_factory: Callable[[], httpx.Client],
+    specs: Sequence[NmtModelSpec] = NMT_MODEL_MANIFEST,
+) -> SetupAction:
+    """串行下载并 SHA256 校验安装官方 Argos `en_zh` + `zh_en` 轻量截屏翻译模型（跳过 stanza）。"""
+
+    def download(report: ProgressFn) -> str:
+        models_dir.mkdir(parents=True, exist_ok=True)
+        pending = [spec for spec in specs if validate_nmt_pair_dir(models_dir / spec.pair) is not None]
+        if not pending:
+            return "本地截屏翻译模型（en_zh / zh_en）已就绪"
+        overall_total = sum(max(0, spec.approx_bytes) for spec in pending) or None
+        completed_offset = 0
+        try:
+            with client_factory() as client:
+                for idx, spec in enumerate(pending, 1):
+                    dl_path = models_dir / f".{spec.pair}.download"
+                    stage = f"下载截屏翻译模型 {spec.pair}（{idx}/{len(pending)}）"
+                    got = download_verified_sha256(
+                        client,
+                        url=spec.url,
+                        expected_sha256_hex=spec.sha256,
+                        asset=spec.filename,
+                        dest=dl_path,
+                        report=report,
+                        stage=stage,
+                        completed_offset=completed_offset,
+                        overall_total=overall_total,
+                    )
+                    completed_offset += got
+                    report(
+                        SetupProgress(
+                            completed_bytes=completed_offset,
+                            total_bytes=overall_total,
+                            percent=percent(completed_offset, overall_total or 0),
+                            stage=f"校验并安装截屏翻译模型 {spec.pair}",
+                        )
+                    )
+                    install_nmt_package(dl_path, models_dir / spec.pair, expected_sha256=spec.sha256)
+                    dl_path.unlink(missing_ok=True)
+        finally:
+            nmt_download_cleanup(models_dir)
+
+        probe = probe_nmt_models([models_dir])
+        if not probe.complete:
+            reasons = [
+                f"{pair}({probe.corrupt_pairs[pair]})" if pair in probe.corrupt_pairs else pair
+                for pair in probe.missing_pairs
+            ]
+            raise LogicError(ErrorCode.dependency_failed, "下载完成但截屏翻译模型不完整：" + "、".join(reasons))
+        return "本地截屏翻译模型（en_zh / zh_en）已下载"
 
     return download

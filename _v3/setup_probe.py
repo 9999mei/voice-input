@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from _contracts import SetupCapability
-from _ocr import default_ocr_languages
+from _ocr import probe_ocr_engine
 from _paths import AppPaths
 from _platform.detect import detect_os
 from _platform.protocol import OsName
@@ -193,8 +193,9 @@ def probe_capabilities(
     session: str,
     which: Callable[[str], str | None],
     portal_version: PortalVersionFn,
-    ocr_languages: Callable[[], list[str]],
     keyboard_devices: Callable[[], list[str]],
+    ocr_probe: Callable[[], SetupCapability] = probe_ocr_engine,
+    nmt_probe: Callable[[], SetupCapability] | None = None,
 ) -> list[SetupCapability]:
     caps = [
         _tool(which, "xclip", "剪贴板 xclip", required=True),
@@ -219,30 +220,9 @@ def probe_capabilities(
         caps.append(_evdev_keyboards(keyboard_devices))
     if not wayland:
         caps.append(_tool(which, "maim", "X11 截图 maim", required=x11))
-    try:
-        langs = set(ocr_languages())
-        lang_error = None
-    except Exception as exc:  # tesseract 缺失或查询失败时原因直接展示
-        langs, lang_error = set(), f"{type(exc).__name__}: {exc}"
-    for code, label in default_ocr_languages():
-        caps.append(
-            SetupCapability(
-                id=f"ocr_{code}",
-                label=label,
-                available=code in langs,
-                required=True,
-                detail=lang_error or (None if code in langs else f"tesseract 缺少 {code} 语言包"),
-            )
-        )
-    caps.append(
-        SetupCapability(
-            id="ocr_jpn",
-            label="OCR 日文（默认不安装）",
-            available="jpn" in langs,
-            required=False,
-            detail=None if "jpn" in langs else "未安装 jpn 语言包；默认不安装",
-        )
-    )
+    caps.append(ocr_probe())
+    if nmt_probe is not None:
+        caps.append(nmt_probe())
     return caps
 
 

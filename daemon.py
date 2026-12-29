@@ -104,9 +104,14 @@ def main() -> None:
     )
     repeat_action = RepeatAction(api=api, last=last, probe=probe, status=status, job_ids=new_job_id)
     actions = DesktopActions(voice=voice, capture=capture_flow, repeat=repeat_action)
-    main_window = MainWindow(paths=paths, origin=origin, environ=os.environ,
-                             on_failed=lambda message: status.error(ErrorCode.dependency_failed, message),
-                             log_max_lines=lambda: read_log_max_lines(paths.config))
+    main_window = MainWindow(
+        paths=paths,
+        origin=origin,
+        environ=os.environ,
+        on_failed=lambda message: status.error(ErrorCode.dependency_failed, message),
+        log_max_lines=lambda: read_log_max_lines(paths.config),
+        get_theme=lambda: config.load().ui_theme,
+    )
     tray = StudioTrayIcon(
         on_open_home=lambda: main_window.show("/"), on_screenshot_translate=actions.screenshot,
         on_pure_ocr=actions.ocr, on_screenshot_annotate=actions.annotate, on_open_setup=lambda: main_window.show("/setup"),
@@ -120,13 +125,15 @@ def main() -> None:
     single = SingleInstanceServer(socket_name(paths), on_show=main_window.show, on_quit=app.quit)  # quit 与托盘「退出」同一路径
     single.listen()
 
-    def sync_autostart() -> None:  # 启动时与设置页改了配置（config_changed）时都按配置落地
+    def sync_config_changes() -> None:  # 启动时与设置页改了配置（config_changed）时都按配置落地（自启 + 主窗主题）
         try:
-            apply_autostart(platform, paths, config.load().autostart_enabled)
+            cfg = config.load()
+            apply_autostart(platform, paths, cfg.autostart_enabled)
+            main_window.sync_theme(cfg.ui_theme)
         except OSError as exc:
             status.error(ErrorCode.config_io, f"开机自启设置失败：{exc}")
 
-    sync_autostart()
+    sync_config_changes()
     if platform.os_name == "linux":
         ensure_portal_app_entry(paths, os.environ)  # 全局快捷键门户按它认本应用
     supervisor.start()
@@ -147,7 +154,7 @@ def main() -> None:
         on_event=lambda ev: bridge.post(
             lambda _ev=ev: dispatch_product_event(_ev, hud=hud, tray=tray, on_confirm_resend=_on_confirm_resend,
                                                   on_component_command=_on_component_command,
-                                                  on_config_changed=sync_autostart)
+                                                  on_config_changed=sync_config_changes)
         ),
         on_connected=status.resend_on_connect,
     )

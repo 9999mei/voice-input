@@ -1,15 +1,22 @@
 """Windows / macOS 主窗口：pywebview（WebView2 / WKWebView）。
 
-信任策略：
-- Windows：先以 `html=""` 建窗，在 UI 线程注册 `CoreWebView2InitializationCompleted`，先绑定
-  `ServerCertificateErrorDetected`（仅按 `tls_policy.allow` 放行 127.0.0.1 且证书 DER 逐字节相同），
-  再在原子锁内导航到目标地址；任何解析异常均强制 `Cancel` 并写 `sys.stderr`。
-- macOS：依赖本应用 CA 已加入登录钥匙串（`_platform.certs`），保持直接加载 `args.url`，不放行任何证书错误。
-- 三端均禁止任何全局证书忽略开关。
+零白闪与完整生命周期（B3）：
+- 创建窗口传 `hidden=True` 与与当前有效主题一致的 `background_color`；
+- Windows UI 线程同步设置 WinForms `BackColor`、WebView2 `DefaultBackgroundColor`、
+  `DwmSetWindowAttribute(20→19)` 原生暗色标题栏及 `CoreWebView2.Profile.PreferredColorScheme`；
+- 严格区分 `core_ready` 与 `page_ready`：先绑证错（仅放行 127.0.0.1 且证书 DER 逐字节相同）、启用默认右键菜单、
+  绑定导航与子资源诊断，再发起导航；跟踪目标 `NavigationId` 的成功 `NavigationCompleted`（附超时兜底仅记诊断、
+  仍以匹配主题底色呈现不裸显白页）后才 `window.show()`；初始化期间缓存最后一次 `Show(route)` 就绪后消费；
+- 关闭即隐藏保活：拦截 `window.events.closing` 转为 `window.hide()`，仅 `Quit`/EOF/初始化失败时真正销毁；
+- 托盘重开免重载：`handle_show(route)` 先恢复最小化态再前置激活，已就绪 SPA 路由通过 `evaluate_js` 调
+  `window.__v3Navigate(route)` 切换面板，不重载整页；
+- 主题实时跟随：`ui_theme=="system"` 时监听 Windows `SystemEvents.UserPreferenceChanged`（退场解绑防泄漏）
+  复读 `AppsUseLightTheme` 刷新 DWM 标题栏与底色，并响应 stdin `SetTheme` 指令；macOS 同步 `NSWindow.appearance`。
 """
 from __future__ import annotations
 
 import argparse
+import json
 import ssl
 import sys
 import threading
@@ -17,13 +24,17 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from _contracts import UiTheme
 from _paths import APP_USER_MODEL_ID, RESOURCES_DIR
-from _platform._win32_api import set_windows_app_user_model_id
+from _platform._win32_api import apply_windows_titlebar_theme, set_windows_app_user_model_id
+from _platform.theme import EffectiveTheme, resolve_effective_theme, theme_bg_hex
 from _window import BackendMissing
 from _window.commands import pump_commands
 from _window.tls_policy import allow, load_cert_der
 
 _WINDOWS_ICON_FILENAME = "ollama-voice-input.ico"
+_SPA_ROUTES = frozenset({"/", "/setup", "/setup/"})
+DEFAULT_REVEAL_TIMEOUT_S = 1.5
 
 
 def _import_webview():
@@ -40,6 +51,34 @@ def _with_route(url: str, route: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path, query, ""))
 
 
+def _is_spa_route(route: str) -> bool:
+    path = urlsplit(route).path or "/"
+    return path in _SPA_ROUTES
+
+
+def _spa_navigate_js(route: str) -> str:
+    encoded = json.dumps(route)
+    return (
+        "(function(){"
+        f"if(typeof window.__v3Navigate==='function'){{window.__v3Navigate({encoded});return true;}}"
+        "return false;"
+        "})()"
+    )
+
+
+def _apply_theme_js(pref: UiTheme, effective: EffectiveTheme) -> str:
+    return (
+        "(function(){"
+        f"if(typeof window.__v3ApplyTheme==='function'){{window.__v3ApplyTheme({json.dumps(pref)},{json.dumps(effective)});}}"
+        "})()"
+    )
+
+
+def _hex_to_rgb(bg_hex: str) -> tuple[int, int, int]:
+    raw = bg_hex.lstrip("#")
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+
+
 def _is_disposed(obj) -> bool:
     return bool(getattr(obj, "IsDisposed", False) or getattr(obj, "Disposing", False))
 
@@ -50,6 +89,17 @@ def _resolve_cert_action(action_cls=None):
     from Microsoft.Web.WebView2.Core import CoreWebView2ServerCertificateErrorAction  # type: ignore[import-not-found]
 
     return CoreWebView2ServerCertificateErrorAction
+
+
+def _resolve_preferred_color_scheme(scheme_cls=None):
+    if scheme_cls is not None:
+        return scheme_cls
+    try:
+        from Microsoft.Web.WebView2.Core import CoreWebView2PreferredColorScheme  # type: ignore[import-not-found]
+
+        return CoreWebView2PreferredColorScheme
+    except ImportError:
+        return None
 
 
 def _resolve_dotnet_action(action_cls=None):
@@ -70,6 +120,39 @@ def _resolve_drawing_icon(icon_cls=None):
         from System.Drawing import Icon  # type: ignore[import-not-found]
 
         return Icon
+    except ImportError:
+        return None
+
+
+def _resolve_drawing_color(color_cls=None):
+    if color_cls is not None:
+        return color_cls
+    try:
+        from System.Drawing import Color  # type: ignore[import-not-found]
+
+        return Color
+    except ImportError:
+        return None
+
+
+def _resolve_system_events(events_cls=None):
+    if events_cls is not None:
+        return events_cls
+    try:
+        from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
+
+        return SystemEvents
+    except ImportError:
+        return None
+
+
+def _resolve_form_window_state(state_cls=None):
+    if state_cls is not None:
+        return state_cls
+    try:
+        from System.Windows.Forms import FormWindowState  # type: ignore[import-not-found]
+
+        return FormWindowState
     except ImportError:
         return None
 
@@ -150,20 +233,22 @@ def _make_cert_error_handler(action_cls, app_cert_der: bytes):
     return on_error
 
 
-def _make_navigation_completed_handler():
-    """WebView2：导航失败时记录状态到 stderr（window.log），成功静默；内部异常隔离不崩 UI 线程。"""
+def _make_navigation_completed_handler(on_completed: Callable[[bool, object], None] | None = None):
+    """WebView2：导航失败时记录状态到 stderr（window.log），成功静默并通知首帧状态机；内部异常隔离不崩 UI 线程。"""
 
     def on_nav_completed(_sender, event) -> None:
         try:
-            if bool(getattr(event, "IsSuccess", True)):
-                return
-            status = getattr(event, "WebErrorStatus", "unknown")
-            nav_id = getattr(event, "NavigationId", "")
-            print(
-                f"[window] WebView2 导航失败：status={status} nav_id={nav_id}",
-                file=sys.stderr,
-                flush=True,
-            )
+            is_success = bool(getattr(event, "IsSuccess", True))
+            nav_id = getattr(event, "NavigationId", None)
+            if not is_success:
+                status = getattr(event, "WebErrorStatus", "unknown")
+                print(
+                    f"[window] WebView2 导航失败：status={status} nav_id={nav_id or ''}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if on_completed is not None:
+                on_completed(is_success, nav_id)
         except Exception as exc:
             print(f"[window] WebView2 导航诊断回调异常：{exc}", file=sys.stderr, flush=True)
 
@@ -208,11 +293,27 @@ def _enable_default_context_menu(core) -> None:
         print(f"[window] WebView2 启用默认右键菜单失败：{exc}", file=sys.stderr, flush=True)
 
 
-def _bind_diagnostics(core) -> None:
+def _bind_diagnostics(
+    core,
+    *,
+    on_nav_starting: Callable[[object], None] | None = None,
+    on_nav_completed: Callable[[bool, object], None] | None = None,
+) -> None:
     """绑定导航与子资源响应失败日志到 stderr；与证书校验异常隔离，失败仅记日志不毁窗。"""
+    if on_nav_starting is not None and getattr(core, "NavigationStarting", None) is not None:
+        def _on_starting(_sender, event) -> None:
+            try:
+                on_nav_starting(event)
+            except Exception as exc:
+                print(f"[window] WebView2 NavigationStarting 回调异常：{exc}", file=sys.stderr, flush=True)
+
+        try:
+            core.NavigationStarting += _on_starting
+        except Exception as exc:
+            print(f"[window] WebView2 绑定 NavigationStarting 失败：{exc}", file=sys.stderr, flush=True)
     if getattr(core, "NavigationCompleted", None) is not None:
         try:
-            core.NavigationCompleted += _make_navigation_completed_handler()
+            core.NavigationCompleted += _make_navigation_completed_handler(on_nav_completed)
         except Exception as exc:
             print(f"[window] WebView2 绑定 NavigationCompleted 失败：{exc}", file=sys.stderr, flush=True)
     if getattr(core, "WebResourceResponseReceived", None) is not None:
@@ -234,6 +335,144 @@ def _apply_form_icon(native_form, ico_str: str | None, drawing_icon_cls=None) ->
         print(f"[window] 设置 WinForms 窗口图标失败：{exc}", file=sys.stderr, flush=True)
 
 
+def _extract_win32_hwnd(native_form) -> int:
+    handle = getattr(native_form, "Handle", None)
+    if handle is None:
+        return 0
+    to_int64 = getattr(handle, "ToInt64", None)
+    if callable(to_int64):
+        try:
+            return int(to_int64())
+        except Exception:
+            return 0
+    try:
+        return int(handle)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _apply_windows_chrome_theme(
+    native_form,
+    wv,
+    core,
+    *,
+    pref: UiTheme,
+    effective: EffectiveTheme,
+    apply_titlebar: Callable[..., bool] = apply_windows_titlebar_theme,
+    drawing_color_cls=None,
+    preferred_color_scheme_cls=None,
+) -> None:
+    """在 WinForms UI 线程同步应用窗口底色、WebView2 底色、DWM 暗色标题栏与 PreferredColorScheme。"""
+    if native_form is None or _is_disposed(native_form):
+        return
+    bg_hex = theme_bg_hex(effective)
+    r, g, b = _hex_to_rgb(bg_hex)
+    color_cls = _resolve_drawing_color(drawing_color_cls)
+    if color_cls is not None:
+        try:
+            color = color_cls.FromArgb(255, r, g, b)
+            native_form.BackColor = color
+            if wv is not None:
+                wv.DefaultBackgroundColor = color
+        except Exception as exc:
+            print(f"[window] 设置 WinForms/WebView2 底色失败：{exc}", file=sys.stderr, flush=True)
+
+    hwnd = _extract_win32_hwnd(native_form)
+    if hwnd > 0:
+        try:
+            apply_titlebar(hwnd, dark=(effective == "dark"))
+        except Exception as exc:
+            print(f"[window] 设置 Windows 标题栏深浅色失败：{exc}", file=sys.stderr, flush=True)
+
+    if core is not None:
+        profile = getattr(core, "Profile", None)
+        if profile is not None and hasattr(profile, "PreferredColorScheme"):
+            scheme_cls = _resolve_preferred_color_scheme(preferred_color_scheme_cls)
+            try:
+                if scheme_cls is not None:
+                    scheme_map = {
+                        "system": getattr(scheme_cls, "Auto", 0),
+                        "light": getattr(scheme_cls, "Light", 1),
+                        "dark": getattr(scheme_cls, "Dark", 2),
+                    }
+                    profile.PreferredColorScheme = scheme_map[pref]
+                else:
+                    profile.PreferredColorScheme = {"system": 0, "light": 1, "dark": 2}[pref]
+            except Exception as exc:
+                print(f"[window] 设置 WebView2 PreferredColorScheme 失败：{exc}", file=sys.stderr, flush=True)
+
+
+def _restore_and_activate_win_form(native_form, window, *, window_state_cls=None) -> None:
+    """Windows 托盘唤醒：最小化先恢复 Normal 再显示并前置激活。"""
+    if native_form is not None and not _is_disposed(native_form):
+        state_cls = _resolve_form_window_state(window_state_cls)
+        minimized = getattr(state_cls, "Minimized", 1) if state_cls is not None else 1
+        normal = getattr(state_cls, "Normal", 0) if state_cls is not None else 0
+        try:
+            if getattr(native_form, "WindowState", None) == minimized:
+                native_form.WindowState = normal
+        except Exception:
+            pass
+    restore_fn = getattr(window, "restore", None)
+    if callable(restore_fn):
+        try:
+            restore_fn()
+        except Exception:
+            pass
+    window.show()
+    if native_form is not None and not _is_disposed(native_form):
+        activate_fn = getattr(native_form, "Activate", None)
+        if callable(activate_fn):
+            try:
+                activate_fn()
+            except Exception:
+                pass
+
+
+def _apply_macos_appearance(native_window, *, pref: UiTheme, effective: EffectiveTheme, appkit_mod=None) -> None:
+    """macOS NSWindow 原生外观跟随系统/亮色/暗色。"""
+    if native_window is None:
+        return
+    setter = getattr(native_window, "setAppearance_", None)
+    if not callable(setter):
+        return
+    if pref == "system":
+        try:
+            setter(None)
+        except Exception:
+            pass
+        return
+    appkit = appkit_mod
+    if appkit is None:
+        try:
+            import AppKit as appkit  # type: ignore[import-not-found]
+        except ImportError:
+            return
+    ns_appearance = getattr(appkit, "NSAppearance", None)
+    if ns_appearance is None:
+        return
+    name = "NSAppearanceNameDarkAqua" if effective == "dark" else "NSAppearanceNameAqua"
+    try:
+        setter(ns_appearance.appearanceNamed_(name))
+    except Exception as exc:
+        print(f"[window] 设置 macOS NSWindow 外观失败：{exc}", file=sys.stderr, flush=True)
+
+
+def _navigate_spa_or_load(window, base_url: str, route: str) -> None:
+    """已就绪主窗切路由：SPA 路由优先经 JS 无刷新切面板，非 SPA 或未就绪回退 load_url。"""
+    next_url = _with_route(base_url, route)
+    if _is_spa_route(route):
+        eval_js = getattr(window, "evaluate_js", None)
+        if callable(eval_js):
+            try:
+                res = eval_js(_spa_navigate_js(route))
+                if res is not False:
+                    return
+            except Exception:
+                pass
+    window.load_url(next_url)
+
+
 def run(
     args: argparse.Namespace,
     *,
@@ -242,9 +481,17 @@ def run(
     resources_dir: Path = RESOURCES_DIR,
     stdin=None,
     set_aumid: Callable[[str], bool] = set_windows_app_user_model_id,
+    apply_titlebar: Callable[..., bool] = apply_windows_titlebar_theme,
+    theme_resolver: Callable[[UiTheme], EffectiveTheme] = resolve_effective_theme,
     cert_action_cls=None,
     dotnet_action_cls=None,
     drawing_icon_cls=None,
+    drawing_color_cls=None,
+    preferred_color_scheme_cls=None,
+    system_events_cls=None,
+    window_state_cls=None,
+    appkit_mod=None,
+    reveal_timeout_s: float = DEFAULT_REVEAL_TIMEOUT_S,
 ) -> int:
     webview = _import_webview() if webview_mod is None else webview_mod
     settings = getattr(webview, "settings", None)
@@ -254,51 +501,363 @@ def run(
     in_stream = sys.stdin if stdin is None else stdin
     resolved_platform = sys.platform if platform is None else platform
 
+    initial_pref: UiTheme = getattr(args, "theme", "system") or "system"
+    initial_effective: EffectiveTheme = theme_resolver(initial_pref)
+    initial_bg = theme_bg_hex(initial_effective)
+
     if resolved_platform != "win32":
-        window = webview.create_window(args.title, args.url, width=1180, height=820, text_select=True)
+        return _run_macos(
+            args,
+            webview=webview,
+            in_stream=in_stream,
+            initial_pref=initial_pref,
+            initial_effective=initial_effective,
+            initial_bg=initial_bg,
+            appkit_mod=appkit_mod,
+            reveal_timeout_s=reveal_timeout_s,
+        )
 
-        def started_non_win() -> None:
-            threading.Thread(
-                target=lambda: pump_commands(
-                    in_stream,
-                    lambda r: (window.load_url(_with_route(args.url, r)), window.show()),
-                    window.destroy,
-                ),
-                name="window-stdin",
-                daemon=True,
-            ).start()
+    return _run_windows(
+        args,
+        webview=webview,
+        app_cert_der=app_cert_der,
+        resources_dir=resources_dir,
+        in_stream=in_stream,
+        initial_pref=initial_pref,
+        initial_effective=initial_effective,
+        initial_bg=initial_bg,
+        set_aumid=set_aumid,
+        apply_titlebar=apply_titlebar,
+        theme_resolver=theme_resolver,
+        cert_action_cls=cert_action_cls,
+        dotnet_action_cls=dotnet_action_cls,
+        drawing_icon_cls=drawing_icon_cls,
+        drawing_color_cls=drawing_color_cls,
+        preferred_color_scheme_cls=preferred_color_scheme_cls,
+        system_events_cls=system_events_cls,
+        window_state_cls=window_state_cls,
+        reveal_timeout_s=reveal_timeout_s,
+    )
 
-        webview.start(started_non_win)
-        return 0
 
+def _run_macos(
+    args: argparse.Namespace,
+    *,
+    webview,
+    in_stream,
+    initial_pref: UiTheme,
+    initial_effective: EffectiveTheme,
+    initial_bg: str,
+    appkit_mod,
+    reveal_timeout_s: float,
+) -> int:
+    window = webview.create_window(
+        args.title,
+        args.url,
+        width=1180,
+        height=820,
+        text_select=True,
+        hidden=True,
+        background_color=initial_bg,
+    )
+    state_lock = threading.Lock()
+    page_ready = False
+    revealed = False
+    allow_close = False
+    pending_route: str | None = None
+    reveal_timer: threading.Timer | None = None
+
+    def _cancel_timer() -> None:
+        nonlocal reveal_timer
+        if reveal_timer is not None:
+            reveal_timer.cancel()
+            reveal_timer = None
+
+    def _reveal() -> None:
+        nonlocal revealed
+        with state_lock:
+            if allow_close:
+                return
+            _cancel_timer()
+            revealed = True
+        _apply_macos_appearance(getattr(window, "native", None), pref=initial_pref, effective=initial_effective, appkit_mod=appkit_mod)
+        window.show()
+
+    def _on_loaded(*_ev) -> None:
+        nonlocal page_ready, pending_route
+        with state_lock:
+            if allow_close:
+                return
+            page_ready = True
+            queued = pending_route
+            pending_route = None
+        if queued is not None:
+            _navigate_spa_or_load(window, args.url, queued)
+        _reveal()
+
+    def _on_closing(*_ev) -> bool:
+        with state_lock:
+            if allow_close:
+                return True
+        hide_fn = getattr(window, "hide", None)
+        if callable(hide_fn):
+            hide_fn()
+        return False
+
+    events = getattr(window, "events", None)
+    if events is not None:
+        if getattr(events, "loaded", None) is not None:
+            events.loaded += _on_loaded
+        if getattr(events, "closing", None) is not None:
+            events.closing += _on_closing
+
+    def handle_show(route: str) -> None:
+        nonlocal pending_route
+        with state_lock:
+            if allow_close:
+                return
+            if not page_ready:
+                pending_route = route
+                return
+        restore_fn = getattr(window, "restore", None)
+        if callable(restore_fn):
+            try:
+                restore_fn()
+            except Exception:
+                pass
+        _navigate_spa_or_load(window, args.url, route)
+        window.show()
+
+    def handle_theme(pref: UiTheme, effective: EffectiveTheme) -> None:
+        _apply_macos_appearance(getattr(window, "native", None), pref=pref, effective=effective, appkit_mod=appkit_mod)
+        eval_js = getattr(window, "evaluate_js", None)
+        if callable(eval_js):
+            try:
+                eval_js(_apply_theme_js(pref, effective))
+            except Exception:
+                pass
+
+    def handle_quit() -> None:
+        nonlocal allow_close
+        with state_lock:
+            allow_close = True
+            _cancel_timer()
+        window.destroy()
+
+    def _on_reveal_timeout() -> None:
+        nonlocal page_ready
+        with state_lock:
+            if revealed or allow_close:
+                return
+            page_ready = True
+        print("[window] macOS 首帧加载超时，已按匹配主题底色呈现窗口", file=sys.stderr, flush=True)
+        _reveal()
+
+    def started_non_win() -> None:
+        nonlocal reveal_timer
+        _apply_macos_appearance(getattr(window, "native", None), pref=initial_pref, effective=initial_effective, appkit_mod=appkit_mod)
+        if reveal_timeout_s > 0:
+            with state_lock:
+                if not page_ready and not allow_close:
+                    reveal_timer = threading.Timer(reveal_timeout_s, _on_reveal_timeout)
+                    reveal_timer.daemon = True
+                    reveal_timer.start()
+        threading.Thread(
+            target=lambda: pump_commands(in_stream, handle_show, handle_quit, handle_theme),
+            name="window-stdin",
+            daemon=True,
+        ).start()
+
+    webview.start(started_non_win)
+    with state_lock:
+        _cancel_timer()
+    return 0
+
+
+def _run_windows(
+    args: argparse.Namespace,
+    *,
+    webview,
+    app_cert_der: bytes,
+    resources_dir: Path,
+    in_stream,
+    initial_pref: UiTheme,
+    initial_effective: EffectiveTheme,
+    initial_bg: str,
+    set_aumid: Callable[[str], bool],
+    apply_titlebar: Callable[..., bool],
+    theme_resolver: Callable[[UiTheme], EffectiveTheme],
+    cert_action_cls,
+    dotnet_action_cls,
+    drawing_icon_cls,
+    drawing_color_cls,
+    preferred_color_scheme_cls,
+    system_events_cls,
+    window_state_cls,
+    reveal_timeout_s: float,
+) -> int:
     set_aumid(APP_USER_MODEL_ID)
     ico_path = Path(resources_dir) / _WINDOWS_ICON_FILENAME
     icon_arg = str(ico_path) if ico_path.is_file() else None
-    window = webview.create_window(args.title, html="", width=1180, height=820, text_select=True)
+    window = webview.create_window(
+        args.title,
+        html="",
+        width=1180,
+        height=820,
+        text_select=True,
+        hidden=True,
+        background_color=initial_bg,
+    )
 
     state_lock = threading.Lock()
     pending_url = args.url
-    ready = False
+    pending_route_after_ready: str | None = None
+    core_ready = False
+    page_ready = False
+    revealed = False
+    allow_close = False
     attached = False
     cert_bound = False
     init_failed = False
     exit_code = 0
+    current_pref: UiTheme = initial_pref
+    current_effective: EffectiveTheme = initial_effective
+    expected_nav_id: object | None = None
+    reveal_timer: threading.Timer | None = None
+    wv_ref: list[object] = [None]
+    core_ref: list[object] = [None]
+    sys_events_binding: list[tuple[object, object] | None] = [None]
+
+    def _cancel_reveal_timer_locked() -> None:
+        nonlocal reveal_timer
+        if reveal_timer is not None:
+            reveal_timer.cancel()
+            reveal_timer = None
+
+    def _unbind_system_events() -> None:
+        binding = sys_events_binding[0]
+        if binding is None:
+            return
+        sys_events_binding[0] = None
+        events_obj, handler = binding
+        try:
+            events_obj.UserPreferenceChanged -= handler
+        except Exception:
+            pass
 
     def _fail_init(message: str) -> None:
-        nonlocal init_failed, exit_code
+        nonlocal init_failed, exit_code, allow_close
         with state_lock:
             if init_failed:
                 return
             init_failed = True
+            allow_close = True
             exit_code = 1
+            _cancel_reveal_timer_locked()
+        _unbind_system_events()
         print(f"[window] {message}", file=sys.stderr, flush=True)
         try:
             window.destroy()
         except Exception:
             pass
 
+    def _apply_current_theme_on_ui() -> None:
+        with state_lock:
+            pref = current_pref
+            eff = current_effective
+        native_form = getattr(window, "native", None)
+        _apply_windows_chrome_theme(
+            native_form,
+            wv_ref[0],
+            core_ref[0],
+            pref=pref,
+            effective=eff,
+            apply_titlebar=apply_titlebar,
+            drawing_color_cls=drawing_color_cls,
+            preferred_color_scheme_cls=preferred_color_scheme_cls,
+        )
+
+    def _reveal_window_on_ui() -> None:
+        nonlocal revealed
+        with state_lock:
+            if init_failed or allow_close:
+                return
+            _cancel_reveal_timer_locked()
+            revealed = True
+        native_form = getattr(window, "native", None)
+        _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls)
+
+    def _on_nav_starting(event) -> None:
+        nonlocal expected_nav_id
+        uri = str(getattr(event, "Uri", "") or "")
+        parts = urlsplit(uri)
+        if (parts.hostname or "").lower() == "127.0.0.1":
+            nav_id = getattr(event, "NavigationId", None)
+            with state_lock:
+                if not page_ready:
+                    expected_nav_id = nav_id
+
+    def _on_nav_completed(is_success: bool, nav_id: object) -> None:
+        nonlocal page_ready, pending_route_after_ready
+        with state_lock:
+            if init_failed or allow_close or page_ready:
+                return
+            if not is_success:
+                return
+            if expected_nav_id is not None and nav_id is not None and nav_id != expected_nav_id:
+                return
+            page_ready = True
+            queued_route = pending_route_after_ready
+            pending_route_after_ready = None
+            _cancel_reveal_timer_locked()
+        if queued_route is not None:
+            _navigate_spa_or_load(window, args.url, queued_route)
+        _reveal_window_on_ui()
+
+    def _on_reveal_timeout() -> None:
+        nonlocal page_ready
+        with state_lock:
+            if revealed or init_failed or allow_close:
+                return
+            page_ready = True
+        print("[window] WebView2 首帧等待超时，已按匹配主题底色呈现窗口", file=sys.stderr, flush=True)
+        native_form = getattr(window, "native", None)
+        if native_form is not None and not _is_disposed(native_form):
+            _invoke_on_ui(native_form, _reveal_window_on_ui, dotnet_action_cls)
+        else:
+            _reveal_window_on_ui()
+
+    def _on_user_pref_changed(_sender, _event) -> None:
+        nonlocal current_effective
+        with state_lock:
+            if init_failed or allow_close or current_pref != "system":
+                return
+        try:
+            new_eff = theme_resolver("system")
+        except Exception:
+            return
+        with state_lock:
+            if current_pref != "system" or new_eff == current_effective:
+                return
+            current_effective = new_eff
+        native_form = getattr(window, "native", None)
+        if native_form is not None and not _is_disposed(native_form):
+            _invoke_on_ui(native_form, _apply_current_theme_on_ui, dotnet_action_cls)
+
+    def _bind_system_events_once() -> None:
+        if sys_events_binding[0] is not None:
+            return
+        events_obj = _resolve_system_events(system_events_cls)
+        if events_obj is None or getattr(events_obj, "UserPreferenceChanged", None) is None:
+            return
+        try:
+            events_obj.UserPreferenceChanged += _on_user_pref_changed
+            sys_events_binding[0] = (events_obj, _on_user_pref_changed)
+        except Exception as exc:
+            print(f"[window] 绑定 Windows SystemEvents.UserPreferenceChanged 失败：{exc}", file=sys.stderr, flush=True)
+
     def _bind_core_and_navigate(core, native_form) -> None:
-        nonlocal cert_bound, ready
+        nonlocal cert_bound, core_ready, reveal_timer
         if _is_disposed(native_form):
             return
         try:
@@ -312,13 +871,19 @@ def run(
         except Exception as exc:
             _fail_init(f"WebView2 证书校验初始化失败：{exc}")
             return
+        core_ref[0] = core
         _enable_default_context_menu(core)
-        _bind_diagnostics(core)
+        _apply_current_theme_on_ui()
+        _bind_diagnostics(core, on_nav_starting=_on_nav_starting, on_nav_completed=_on_nav_completed)
         with state_lock:
             if init_failed:
                 return
-            ready = True
+            core_ready = True
             target_url = pending_url
+            if reveal_timeout_s > 0 and not page_ready and reveal_timer is None:
+                reveal_timer = threading.Timer(reveal_timeout_s, _on_reveal_timeout)
+                reveal_timer.daemon = True
+                reveal_timer.start()
         try:
             core.Navigate(target_url)
         except Exception as exc:
@@ -330,11 +895,14 @@ def run(
         if native_form is None or _is_disposed(native_form):
             return
         _apply_form_icon(native_form, icon_arg, drawing_icon_cls)
+        wv = _resolve_webview2_control(native_form)
+        wv_ref[0] = wv
+        _apply_current_theme_on_ui()
+        _bind_system_events_once()
         with state_lock:
             if attached or init_failed:
                 return
             attached = True
-        wv = _resolve_webview2_control(native_form)
         if wv is None:
             _fail_init("无法获取 WebView2 控件（window.native.webview 为空）")
             return
@@ -370,34 +938,88 @@ def run(
             return
         _invoke_on_ui(native_form, _attach_on_ui, dotnet_action_cls)
 
+    def _on_closing(*_event_args) -> bool:
+        with state_lock:
+            if allow_close or init_failed:
+                return True
+        hide_fn = getattr(window, "hide", None)
+        if callable(hide_fn):
+            hide_fn()
+        return False
+
     events = getattr(window, "events", None)
-    before_show = getattr(events, "before_show", None) if events is not None else None
-    if before_show is not None:
-        before_show += _attach_windows_webview
+    if events is not None:
+        before_show = getattr(events, "before_show", None)
+        if before_show is not None:
+            before_show += _attach_windows_webview
+        closing = getattr(events, "closing", None)
+        if closing is not None:
+            closing += _on_closing
 
     def handle_show(route: str) -> None:
-        nonlocal pending_url
+        nonlocal pending_url, pending_route_after_ready
         next_url = _with_route(args.url, route)
         with state_lock:
-            if init_failed:
+            if init_failed or allow_close:
                 return
             pending_url = next_url
-            is_ready = ready
-        if is_ready:
-            window.load_url(next_url)
+            if not core_ready:
+                return
+            if not page_ready:
+                pending_route_after_ready = route
+                return
+        native_form = getattr(window, "native", None)
+        if native_form is not None and not _is_disposed(native_form):
+            _invoke_on_ui(
+                native_form,
+                lambda: _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls),
+                dotnet_action_cls,
+            )
+        else:
             window.show()
+        _navigate_spa_or_load(window, args.url, route)
+
+    def handle_theme(pref: UiTheme, effective: EffectiveTheme) -> None:
+        nonlocal current_pref, current_effective
+        with state_lock:
+            if init_failed or allow_close:
+                return
+            current_pref = pref
+            current_effective = effective
+        native_form = getattr(window, "native", None)
+        if native_form is not None and not _is_disposed(native_form):
+            _invoke_on_ui(native_form, _apply_current_theme_on_ui, dotnet_action_cls)
+        eval_js = getattr(window, "evaluate_js", None)
+        if callable(eval_js):
+            try:
+                eval_js(_apply_theme_js(pref, effective))
+            except Exception:
+                pass
+
+    def handle_quit() -> None:
+        nonlocal allow_close
+        with state_lock:
+            allow_close = True
+            _cancel_reveal_timer_locked()
+        _unbind_system_events()
+        window.destroy()
 
     def started_win() -> None:
         _attach_windows_webview()
         threading.Thread(
-            target=lambda: pump_commands(in_stream, handle_show, window.destroy),
+            target=lambda: pump_commands(in_stream, handle_show, handle_quit, handle_theme),
             name="window-stdin",
             daemon=True,
         ).start()
 
     start_kwargs = {"icon": icon_arg} if icon_arg is not None else {}
-    webview.start(started_win, **start_kwargs)
+    try:
+        webview.start(started_win, **start_kwargs)
+    finally:
+        with state_lock:
+            _cancel_reveal_timer_locked()
+        _unbind_system_events()
     return exit_code
 
 
-__all__ = ["run"]
+__all__ = ["DEFAULT_REVEAL_TIMEOUT_S", "run"]

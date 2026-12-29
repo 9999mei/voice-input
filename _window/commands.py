@@ -1,12 +1,22 @@
-"""窗口进程 stdin 协议：每行一个 JSON。{"cmd": "show", "route": "/setup"} → 导航并前置；{"cmd": "quit"} 或 EOF → 退出。
+"""窗口进程 stdin 协议：每行一个 JSON。
 
-其它输入（空行、坏 JSON、未知命令、非 / 开头的路由）一律忽略：stdin 只由应用主进程写。
+- `{"cmd": "show", "route": "/setup"}` → 恢复/前置并切换路由（免重载）；
+- `{"cmd": "theme", "theme": "system", "effective": "dark"}` → 实时同步窗口标题栏与底色；
+- `{"cmd": "quit"}` 或 EOF → 真正退出销毁窗口。
+
+其它输入（空行、坏 JSON、未知命令、非法取值）一律忽略：stdin 只由应用主进程写。
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Literal
+
+UiThemeValue = Literal["system", "light", "dark"]
+EffectiveThemeValue = Literal["light", "dark"]
+_VALID_THEMES = frozenset({"system", "light", "dark"})
+_VALID_EFFECTIVE = frozenset({"light", "dark"})
 
 
 @dataclass(frozen=True)
@@ -15,11 +25,17 @@ class Show:
 
 
 @dataclass(frozen=True)
+class SetTheme:
+    theme: UiThemeValue
+    effective: EffectiveThemeValue
+
+
+@dataclass(frozen=True)
 class Quit:
     pass
 
 
-Command = Show | Quit
+Command = Show | SetTheme | Quit
 
 
 def parse_command(line: str) -> Command | None:
@@ -29,15 +45,29 @@ def parse_command(line: str) -> Command | None:
         return None
     if not isinstance(data, dict):
         return None
-    if data.get("cmd") == "quit":
+    cmd = data.get("cmd")
+    if cmd == "quit":
         return Quit()
-    route = data.get("route")
-    if data.get("cmd") == "show" and isinstance(route, str) and route.startswith("/") and not route.startswith("//"):
-        return Show(route)
+    if cmd == "show":
+        route = data.get("route")
+        if isinstance(route, str) and route.startswith("/") and not route.startswith("//"):
+            return Show(route)
+        return None
+    if cmd == "theme":
+        theme = data.get("theme")
+        effective = data.get("effective")
+        if theme in _VALID_THEMES and effective in _VALID_EFFECTIVE:
+            return SetTheme(theme=theme, effective=effective)
+        return None
     return None
 
 
-def pump_commands(lines: Iterable[str], on_show: Callable[[str], None], on_quit: Callable[[], None]) -> None:
+def pump_commands(
+    lines: Iterable[str],
+    on_show: Callable[[str], None],
+    on_quit: Callable[[], None],
+    on_theme: Callable[[UiThemeValue, EffectiveThemeValue], None] | None = None,
+) -> None:
     """逐行分派，quit 或输入结束（应用关掉管道/退出）都调用 on_quit 一次后返回。"""
     for line in lines:
         command = parse_command(line)
@@ -45,12 +75,19 @@ def pump_commands(lines: Iterable[str], on_show: Callable[[str], None], on_quit:
             break
         if isinstance(command, Show):
             on_show(command.route)
+        elif isinstance(command, SetTheme) and on_theme is not None:
+            on_theme(command.theme, command.effective)
     on_quit()
 
 
 def encode(command: Command) -> bytes:
-    payload = {"cmd": "quit"} if isinstance(command, Quit) else {"cmd": "show", "route": command.route}
+    if isinstance(command, Quit):
+        payload: dict[str, object] = {"cmd": "quit"}
+    elif isinstance(command, SetTheme):
+        payload = {"cmd": "theme", "theme": command.theme, "effective": command.effective}
+    else:
+        payload = {"cmd": "show", "route": command.route}
     return (json.dumps(payload) + "\n").encode("utf-8")
 
 
-__all__ = ["Command", "Quit", "Show", "encode", "parse_command", "pump_commands"]
+__all__ = ["Command", "Quit", "SetTheme", "Show", "encode", "parse_command", "pump_commands"]

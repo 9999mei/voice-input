@@ -80,12 +80,22 @@ class FakeTasks:
 
 class Facts:
     def __init__(self, **have: bool) -> None:
-        self.have = {k: have.get(k, False) for k in ("ollama", "model", "runtime", "weights")}
+        self.have = {
+            "nmt": have.get("nmt", True),
+            "ollama": have.get("ollama", False),
+            "model": have.get("model", False),
+            "runtime": have.get("runtime", False),
+            "weights": have.get("weights", False),
+        }
 
     def build(self) -> SequenceFacts:
-        return SequenceFacts(ollama_installed=lambda: self.have["ollama"], ollama_has_model=lambda: self.have["model"],
-                             asr_runtime_installed=lambda: self.have["runtime"],
-                             asr_weights_complete=lambda: self.have["weights"])
+        return SequenceFacts(
+            ollama_installed=lambda: self.have["ollama"],
+            ollama_has_model=lambda: self.have["model"],
+            asr_runtime_installed=lambda: self.have["runtime"],
+            asr_weights_complete=lambda: self.have["weights"],
+            nmt_models_complete=lambda: self.have["nmt"],
+        )
 
 
 def _ollama(registry: ComponentRegistry, state: str, reason: str | None = None) -> None:
@@ -109,33 +119,45 @@ def _settled(seq: InstallSequence):
 def test_steps_run_in_order_and_skip_what_is_already_there(tmp_path):
     registry, tasks = ComponentRegistry(), FakeTasks()
     _ollama(registry, "running")
-    seq = _sequence(tmp_path, tasks, Facts(ollama=True, model=True, runtime=True), registry)
+    seq = _sequence(tmp_path, tasks, Facts(nmt=False, ollama=True, model=True, runtime=True), registry)
     assert seq.start().state == InstallAllState.running
-    _wait_until(lambda: tasks.started)
-    assert tasks.started == [SetupTaskKind.asr_download] and seq.status().current == InstallStepKind.asr_download
+    # Step 1 必须先跑 nmt_download，再跳过 Ollama/ASR 环境并执行 asr_download
+    _wait_until(lambda: tasks.started == [SetupTaskKind.nmt_download])
+    assert seq.status().current == InstallStepKind.nmt_download
+    tasks.finish(SetupTaskKind.nmt_download, SetupTaskState.succeeded, "NMT 已下载")
+    _wait_until(lambda: tasks.started == [SetupTaskKind.nmt_download, SetupTaskKind.asr_download])
+    assert seq.status().current == InstallStepKind.asr_download
     tasks.finish(SetupTaskKind.asr_download, SetupTaskState.succeeded, "已下载")
     done = _settled(seq)
     assert [s.kind for s in done.steps] == list(InstallStepKind)
-    assert (done.state, done.current, _states(done)) == (InstallAllState.done, None, [S.skipped, S.done, S.skipped, S.skipped, S.done])
-    assert done.steps[4].message == "已下载" and done.steps[4].task_id is not None
+    assert (done.state, done.current, _states(done)) == (
+        InstallAllState.done,
+        None,
+        [S.done, S.skipped, S.done, S.skipped, S.skipped, S.done],
+    )
+    assert done.steps[0].message == "NMT 已下载" and done.steps[0].task_id is not None
+    assert done.steps[5].message == "已下载" and done.steps[5].task_id is not None
 
 
 def test_wait_ollama_follows_component_snapshot(tmp_path):
     registry, tasks = ComponentRegistry(), FakeTasks()
     seq = _sequence(tmp_path / "a", tasks, Facts(ollama=True, model=True, runtime=True, weights=True), registry)
     seq.start()
-    _wait_until(lambda: seq.status().steps[1].message == "等待 Ollama 运行")
+    _wait_until(lambda: seq.status().steps[2].message == "等待 Ollama 运行")
     _ollama(registry, "stopped", "端口 17947 被 PID 7（ollama）占用，未抢占")
     failed = _settled(seq)
-    assert (failed.state, failed.current, _states(failed)) == (InstallAllState.failed, InstallStepKind.wait_ollama,
-                                                               [S.skipped, S.failed, S.pending, S.pending, S.pending])
-    assert failed.steps[1].message == "Ollama 已停止：端口 17947 被 PID 7（ollama）占用，未抢占"
+    assert (failed.state, failed.current, _states(failed)) == (
+        InstallAllState.failed,
+        InstallStepKind.wait_ollama,
+        [S.skipped, S.skipped, S.failed, S.pending, S.pending, S.pending],
+    )
+    assert failed.steps[2].message == "Ollama 已停止：端口 17947 被 PID 7（ollama）占用，未抢占"
 
     _ollama(registry, "starting")
     slow = _sequence(tmp_path / "b", FakeTasks(), Facts(ollama=True), registry, wait_ollama_s=0.05)
     slow.start()
     timed_out = _settled(slow)
-    assert timed_out.steps[1].message == "Ollama 未在 0.05 秒内运行：starting（无原因）"
+    assert timed_out.steps[2].message == "Ollama 未在 0.05 秒内运行：starting（无原因）"
 
 
 def test_failed_task_stops_and_next_start_retries_from_that_step(tmp_path):
@@ -148,7 +170,7 @@ def test_failed_task_stops_and_next_start_retries_from_that_step(tmp_path):
     tasks.finish(SetupTaskKind.ollama_pull, SetupTaskState.interrupted, "安装进程已中断（服务重启或被结束），可重试")
     failed = _settled(seq)
     assert (failed.state, failed.current) == (InstallAllState.failed, InstallStepKind.ollama_pull)
-    assert _states(failed) == [S.skipped, S.done, S.failed, S.pending, S.pending] and "已中断" in failed.steps[2].message
+    assert _states(failed) == [S.skipped, S.skipped, S.done, S.failed, S.pending, S.pending] and "已中断" in failed.steps[3].message
     assert tasks.started == [SetupTaskKind.ollama_pull]  # 后续步骤未执行
 
     facts.have.update(runtime=True, weights=True)
@@ -156,7 +178,7 @@ def test_failed_task_stops_and_next_start_retries_from_that_step(tmp_path):
     _wait_until(lambda: len(tasks.started) == 2)
     tasks.finish(SetupTaskKind.ollama_pull, SetupTaskState.succeeded, "qwen3.5:4b 已下载")
     done = _settled(seq)
-    assert done.state == InstallAllState.done and _states(done) == [S.skipped, S.done, S.done, S.skipped, S.skipped]
+    assert done.state == InstallAllState.done and _states(done) == [S.skipped, S.skipped, S.done, S.done, S.skipped, S.skipped]
 
 
 def test_duplicate_start_returns_same_status_and_restart_resumes_running_sequence(tmp_path):
@@ -175,16 +197,16 @@ def test_duplicate_start_returns_same_status_and_restart_resumes_running_sequenc
     assert _settled(seq).state == InstallAllState.done
 
     # 服务端重启：install_all.json 停在 running、当前步的 worker 仍在跑
-    restarted, worker = FakeTasks(), None
+    restarted = FakeTasks()
     worker = restarted.start(SetupTaskKind.asr_runtime_install)
-    steps = [InstallStep(kind=k, state=S.done if i < 3 else S.running if i == 3 else S.pending)
+    steps = [InstallStep(kind=k, state=S.done if i < 4 else S.running if i == 4 else S.pending)
              for i, k in enumerate(InstallStepKind)]
     state_file = tmp_path / "restart" / "install_all.json"
     state_file.parent.mkdir()
     state_file.write_text(InstallAllStatus(state=InstallAllState.running, current=InstallStepKind.asr_runtime_install,
                                            steps=steps).model_dump_json(), encoding="utf-8")
     resumed = _sequence(tmp_path / "restart", restarted, facts, registry)
-    _wait_until(lambda: resumed.status().steps[3].task_id == worker.task_id)
+    _wait_until(lambda: resumed.status().steps[4].task_id == worker.task_id)
     restarted.finish(SetupTaskKind.asr_runtime_install, SetupTaskState.succeeded)
     _wait_until(lambda: len(restarted.started) == 2)
     assert restarted.started == [SetupTaskKind.asr_runtime_install, SetupTaskKind.asr_download]  # 沿用同一任务
@@ -203,7 +225,9 @@ def test_install_all_route_is_local_and_check_carries_status(tmp_path):
     assert res.status_code == 202 and res.json()["state"] == "running"
     _settled(seq)
     body = local_client(app).get("/api/setup/check").json()["install_all"]
-    assert body["state"] == "done" and [s["state"] for s in body["steps"]] == ["skipped", "done", "skipped", "skipped", "skipped"]
+    assert body["state"] == "done" and [s["state"] for s in body["steps"]] == [
+        "skipped", "skipped", "done", "skipped", "skipped", "skipped",
+    ]
 
 
 def _report_states(registry: ComponentRegistry, *, ollama="running", asr="running", asr_reason=None, asr_pid=None) -> None:
@@ -256,6 +280,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
         ollama_has_model=lambda: True,
         asr_runtime_installed=lambda: True,
         asr_weights_complete=lambda: True,
+        nmt_models_complete=lambda: True,
         asr_hardware_probe=lambda: AsrHardwareProbe(None, "驱动过旧", error="请升级 NVIDIA 驱动到 570 及以上"),
         asr_installed_variant=lambda: "cpu",
         asr_runtime_on_disk=lambda: True,
@@ -266,8 +291,8 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
     seq1.start()
     res1 = _settled(seq1)
     assert res1.state == InstallAllState.failed and res1.current == InstallStepKind.asr_runtime_install
-    assert "570" in res1.steps[3].message and cmds1 == [] and tasks1.started == []
-    assert invalidations["n"] == 2  # 进入与退出 Step 4 均失效硬件缓存
+    assert "570" in res1.steps[4].message and cmds1 == [] and tasks1.started == []
+    assert invalidations["n"] == 2  # 进入与退出 Step 5 均失效硬件缓存
 
     # 2) 磁盘不足：先于停服直接失败，绝不发 stop、不启 worker
     reg2, tasks2, ev2 = ComponentRegistry(), FakeTasks(), EventBus()
@@ -279,6 +304,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
         ollama_has_model=lambda: True,
         asr_runtime_installed=lambda: True,
         asr_weights_complete=lambda: True,
+        nmt_models_complete=lambda: True,
         asr_hardware_probe=lambda: AsrHardwareProbe("cuda", "RTX 4070"),
         asr_installed_variant=lambda: "cpu",
         asr_runtime_on_disk=lambda: True,
@@ -287,7 +313,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
     seq2 = InstallSequence(tasks=tasks2, facts=facts2, components=reg2, events=ev2, state_file=tmp_path / "disk.json", poll_s=0.01)
     seq2.start()
     res2 = _settled(seq2)
-    assert res2.state == InstallAllState.failed and "磁盘空间不足（cuda）" in res2.steps[3].message
+    assert res2.state == InstallAllState.failed and "磁盘空间不足（cuda）" in res2.steps[4].message
     assert cmds2 == [] and tasks2.started == []
 
     # 3) 停服早停条件：仅 (stopped, pid is not None, "无法结束组件进程" in reason) 立即中止，绝不启 worker
@@ -305,6 +331,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
         ollama_has_model=lambda: True,
         asr_runtime_installed=lambda: True,
         asr_weights_complete=lambda: True,
+        nmt_models_complete=lambda: True,
         asr_hardware_probe=lambda: AsrHardwareProbe("cuda", "RTX 4070"),
         asr_installed_variant=lambda: "cpu",
         asr_runtime_on_disk=lambda: True,
@@ -315,7 +342,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
     )
     seq3.start()
     res3 = _settled(seq3)
-    assert res3.state == InstallAllState.failed and "无法结束组件进程" in res3.steps[3].message and tasks3.started == []
+    assert res3.state == InstallAllState.failed and "无法结束组件进程" in res3.steps[4].message and tasks3.started == []
 
     # 4) 停服后 worker 失败 → Step 4 ⑥ 自动补发 retry 恢复旧 ASR
     reg4, tasks4, ev4 = ComponentRegistry(), FakeTasks(), EventBus()
@@ -369,11 +396,11 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
     _wait_until(lambda: tasks5.started == [SetupTaskKind.asr_runtime_install])
     tasks5.finish(SetupTaskKind.asr_runtime_install, SetupTaskState.succeeded, "CUDA 已安装")
     res5 = _settled(seq5)
-    assert res5.state == InstallAllState.done and res5.steps[3].state == InstallStepState.done
+    assert res5.state == InstallAllState.done and res5.steps[4].state == InstallStepState.done
     assert retry_hits["n"] >= 2 and reg5.get(ComponentName.asr).state == ComponentState.starting
     assert cmds5[0] == ("stop", "asr") and cmds5[1] == ("retry", "asr")
 
-    # 6) 已有 running worker（服务端重启恢复）：Step 4 ① 直接复用，不重停 ASR、不重查磁盘
+    # 6) 已有 running worker（服务端重启恢复）：Step 5 ① 直接复用，不重停 ASR、不重查磁盘
     reg6, tasks6, ev6 = ComponentRegistry(), FakeTasks(), EventBus()
     _report_states(reg6, asr="stopped", asr_pid=None, asr_reason=UPGRADE_STOP_REASON)
     running_task = tasks6.start(SetupTaskKind.asr_runtime_install)
@@ -383,6 +410,7 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
         ollama_has_model=lambda: True,
         asr_runtime_installed=lambda: False,
         asr_weights_complete=lambda: True,
+        nmt_models_complete=lambda: True,
         asr_hardware_probe=lambda: probe_called.__setitem__("n", probe_called["n"] + 1) or AsrHardwareProbe("cuda", "x"),
         asr_installed_variant=lambda: None,
         asr_runtime_on_disk=lambda: True,
@@ -391,7 +419,225 @@ def test_step4_safe_upgrade_order_early_abort_recovery_and_post_step5_restart(tm
     ev6.subscribe(lambda e: _report_states(reg6, asr="starting") if getattr(e, "action", None) == "retry" else None)
     seq6 = InstallSequence(tasks=tasks6, facts=facts6, components=reg6, events=ev6, state_file=tmp_path / "resume6.json", poll_s=0.01)
     seq6.start()
-    _wait_until(lambda: seq6.status().steps[3].task_id == running_task.task_id)
+    _wait_until(lambda: seq6.status().steps[4].task_id == running_task.task_id)
     assert probe_called["n"] == 0 and tasks6.started == [SetupTaskKind.asr_runtime_install]
     tasks6.finish(SetupTaskKind.asr_runtime_install, SetupTaskState.succeeded, "续跑完成")
     assert _settled(seq6).state == InstallAllState.done
+
+
+def _legacy_five_step_payload(state: str, current: str | None, step_states: list[str]) -> str:
+    import json
+
+    kinds = ("ollama_install", "wait_ollama", "ollama_pull", "asr_runtime_install", "asr_download")
+    return json.dumps(
+        {
+            "state": state,
+            "current": current,
+            "steps": [{"kind": k, "state": st, "message": "", "task_id": None} for k, st in zip(kinds, step_states)],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_legacy_five_step_install_all_migration_and_corrupt_file_recovery(tmp_path):
+    """闭合 B2：旧 5 步 install_all.json 一次性迁移覆盖 done(有/无NMT)/failed/running/idle + 坏文件绝不崩启动。"""
+    import json
+
+    registry = ComponentRegistry()
+    _ollama(registry, "running")
+
+    # 1) done + NMT 尚未安装 → 迁移为 idle 且 Step 1=pending 引导下载，同时原子写回 6 步格式
+    f_done_missing = tmp_path / "done-missing" / "install_all.json"
+    f_done_missing.parent.mkdir()
+    f_done_missing.write_text(
+        _legacy_five_step_payload("done", None, ["skipped", "done", "done", "done", "done"]),
+        encoding="utf-8",
+    )
+    seq_dm = _sequence(tmp_path / "done-missing", FakeTasks(), Facts(nmt=False, ollama=True, model=True, runtime=True, weights=True), registry)
+    st_dm = seq_dm.status()
+    assert st_dm.state == InstallAllState.idle and st_dm.current is None
+    assert [s.kind for s in st_dm.steps] == list(InstallStepKind)
+    assert st_dm.steps[0].state == S.pending and "一键装齐" in st_dm.steps[0].message
+    assert len(json.loads(f_done_missing.read_text(encoding="utf-8"))["steps"]) == 6
+
+    # 2) done + NMT 已安装 → 迁移为 done 且 Step 1=done
+    f_done_ok = tmp_path / "done-ok" / "install_all.json"
+    f_done_ok.parent.mkdir()
+    f_done_ok.write_text(
+        _legacy_five_step_payload("done", None, ["done", "done", "done", "done", "done"]),
+        encoding="utf-8",
+    )
+    seq_do = _sequence(tmp_path / "done-ok", FakeTasks(), Facts(nmt=True, ollama=True, model=True, runtime=True, weights=True), registry)
+    st_do = seq_do.status()
+    assert st_do.state == InstallAllState.done and st_do.steps[0].state == S.done
+    assert len(json.loads(f_done_ok.read_text(encoding="utf-8"))["steps"]) == 6
+
+    # 3) failed → 保留 failed 与原 current，补齐 Step 1 并原子写回
+    f_failed = tmp_path / "failed" / "install_all.json"
+    f_failed.parent.mkdir()
+    f_failed.write_text(
+        _legacy_five_step_payload("failed", "ollama_pull", ["skipped", "done", "failed", "pending", "pending"]),
+        encoding="utf-8",
+    )
+    seq_f = _sequence(tmp_path / "failed", FakeTasks(), Facts(nmt=False, ollama=True), registry)
+    st_f = seq_f.status()
+    assert st_f.state == InstallAllState.failed and st_f.current == InstallStepKind.ollama_pull
+    assert _states(st_f) == [S.pending, S.skipped, S.done, S.failed, S.pending, S.pending]
+
+    # 4) idle → 迁移为 6 步 idle
+    f_idle = tmp_path / "idle" / "install_all.json"
+    f_idle.parent.mkdir()
+    f_idle.write_text(
+        _legacy_five_step_payload("idle", None, ["pending", "pending", "pending", "pending", "pending"]),
+        encoding="utf-8",
+    )
+    seq_i = _sequence(tmp_path / "idle", FakeTasks(), Facts(nmt=False), registry)
+    st_i = seq_i.status()
+    assert st_i.state == InstallAllState.idle and len(st_i.steps) == 6 and all(s.state == S.pending for s in st_i.steps)
+
+    # 5) running → 迁移后保留 running 并平滑续跑完成
+    f_running = tmp_path / "running" / "install_all.json"
+    f_running.parent.mkdir()
+    f_running.write_text(
+        _legacy_five_step_payload("running", "asr_download", ["skipped", "done", "done", "done", "running"]),
+        encoding="utf-8",
+    )
+    tasks_r = FakeTasks()
+    running_dl = tasks_r.start(SetupTaskKind.asr_download)
+    seq_r = _sequence(tmp_path / "running", tasks_r, Facts(nmt=True, ollama=True, model=True, runtime=True, weights=False), registry)
+    _wait_until(lambda: seq_r.status().steps[5].task_id == running_dl.task_id)
+    tasks_r.finish(SetupTaskKind.asr_download, SetupTaskState.succeeded, "完成")
+    assert _settled(seq_r).state == InstallAllState.done
+
+    # 6) 坏 JSON / 结构损坏 → 安全重置为 6 步 idle，绝不崩溃
+    for name, payload in (("bad-json", "{broken"), ("bad-root", "[]"), ("bad-steps", '{"state":"idle","steps":[]}')):
+        f_bad = tmp_path / name / "install_all.json"
+        f_bad.parent.mkdir()
+        f_bad.write_text(payload, encoding="utf-8")
+        seq_b = _sequence(tmp_path / name, FakeTasks(), Facts(nmt=False), registry)
+        st_b = seq_b.status()
+        assert st_b.state == InstallAllState.idle and len(st_b.steps) == 6
+        assert len(json.loads(f_bad.read_text(encoding="utf-8"))["steps"]) == 6
+
+
+def test_nmt_download_route_and_action_sha256_zip_install(tmp_path):
+    """验证 POST /api/setup/nmt/download 本机鉴权 + nmt_download_action 固定 SHA256 校验与原子白名单安装。"""
+    import hashlib
+    import io
+    import struct
+    import zipfile
+
+    import httpx
+
+    from _contracts import LogicError
+    from _nmt import NmtModelSpec, probe_nmt_models
+    from _v3.setup_actions import nmt_download_action
+
+    # 1) 路由仅本机（LAN 403，本机 202 返回 SetupTask）
+    tasks = FakeTasks()
+    registry = ComponentRegistry()
+    seq = _sequence(tmp_path / "seq-nmt", tasks, Facts(nmt=False), registry)
+    setup = SetupService(probes=FakeWorld().probes(), tasks=tasks, sequence=seq, components=registry)
+    app = create_app(build_sandbox_runtime(root=tmp_path / "sb-nmt", token=TEST_TOKEN, setup=setup))
+    assert lan_client(app).post("/api/setup/nmt/download", headers=lan_headers()).status_code == 403
+    res = local_client(app).post("/api/setup/nmt/download", headers=local_headers())
+    assert res.status_code == 202 and res.json()["kind"] == "nmt_download" and res.json()["state"] == "running"
+
+    # 2) nmt_download_action 真实流式下载 + 固定 SHA256 校验 + 白名单解压（跳过 stanza/）
+    def _make_argos_zip(pair: str) -> tuple[bytes, str]:
+        buf = io.BytesIO()
+        prefix = f"translate-{pair}-1_9"
+        # 构造最小合法 CT2 v6 头 + 合法 JSON + 合法空 SentencePiece protobuf 字段（单字节 tag/varint 避免零文件）
+        # 注意 validate_nmt_pair_dir 实际调 sentencepiece.SentencePieceProcessor().LoadFromFile()，借用真测试辅助函数生成！
+        import sentencepiece as spm  # type: ignore[import-not-found]
+
+        sp_dir = tmp_path / f"sp-{pair}"
+        sp_dir.mkdir(exist_ok=True)
+        corpus = sp_dir / "corpus.txt"
+        corpus.write_text("hello world\n你好世界\nlocal translation\n", encoding="utf-8")
+        prefix_sp = sp_dir / "sp"
+        spm.SentencePieceTrainer.train(
+            input=str(corpus),
+            model_prefix=str(prefix_sp),
+            vocab_size=24,
+            character_coverage=1.0,
+            model_type="char",
+            minloglevel=2,
+        )
+        sp_bytes = (sp_dir / "sp.model").read_bytes()
+        spec_name = b"TransformerBase\x00"
+        ct2_bin = struct.pack("<IH", 6, len(spec_name)) + spec_name + b"\x00" * 16
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(f"{prefix}/sentencepiece.model", sp_bytes)
+            zf.writestr(f"{prefix}/model/model.bin", ct2_bin)
+            zf.writestr(f"{prefix}/model/config.json", '{"model_type":"TransformerBase"}')
+            zf.writestr(f"{prefix}/model/shared_vocabulary.json", '["<blank>","<s>","</s>"]')
+            zf.writestr(f"{prefix}/stanza/unused_huge.pt", b"SHOULD_BE_SKIPPED")
+        raw = buf.getvalue()
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    en_zh_zip, en_zh_sha = _make_argos_zip("en_zh")
+    zh_en_zip, zh_en_sha = _make_argos_zip("zh_en")
+    specs = (
+        NmtModelSpec(
+            pair="en_zh",
+            from_code="en",
+            to_code="zh",
+            filename="en_zh.argosmodel",
+            url="https://argos.test/en_zh.argosmodel",
+            sha256=en_zh_sha,
+            approx_bytes=len(en_zh_zip),
+        ),
+        NmtModelSpec(
+            pair="zh_en",
+            from_code="zh",
+            to_code="en",
+            filename="zh_en.argosmodel",
+            url="https://argos.test/zh_en.argosmodel",
+            sha256=zh_en_sha,
+            approx_bytes=len(zh_en_zip),
+        ),
+    )
+    blobs = {specs[0].url: en_zh_zip, specs[1].url: zh_en_zip}
+
+    def transport_handler(req: httpx.Request) -> httpx.Response:
+        data = blobs[str(req.url)]
+        return httpx.Response(200, content=data, headers={"content-length": str(len(data))})
+
+    models_dir = tmp_path / "nmt-models"
+    progress_events: list = []
+    action = nmt_download_action(
+        models_dir=models_dir,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(transport_handler)),
+        specs=specs,
+    )
+    msg = action(progress_events.append)
+    assert "en_zh / zh_en" in msg and progress_events
+    probe = probe_nmt_models([models_dir])
+    assert probe.complete is True and probe.missing_pairs == () and probe.corrupt_pairs == {}
+    assert not (models_dir / "en_zh" / "stanza").exists()
+    assert not (models_dir / "zh_en" / "stanza").exists()
+
+    # SHA256 不一致必须拒绝安装且不污染目标目录
+    bad_dir = tmp_path / "nmt-bad"
+    bad_specs = (
+        NmtModelSpec(
+            pair="en_zh",
+            from_code="en",
+            to_code="zh",
+            filename=specs[0].filename,
+            url=specs[0].url,
+            sha256="0" * 64,
+            approx_bytes=len(en_zh_zip),
+        ),
+    )
+    bad_action = nmt_download_action(
+        models_dir=bad_dir,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(transport_handler)),
+        specs=bad_specs,
+    )
+    import pytest
+
+    with pytest.raises(LogicError, match="sha256"):
+        bad_action(lambda _p: None)
+    assert not (bad_dir / "en_zh").exists()

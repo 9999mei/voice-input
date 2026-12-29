@@ -159,6 +159,50 @@ def expected_sha256(sums_text: str, asset: str) -> str:
     raise LogicError(ErrorCode.dependency_failed, f"官方校验清单中没有 {asset}")
 
 
+def download_verified_sha256(
+    client: httpx.Client,
+    *,
+    url: str,
+    expected_sha256_hex: str,
+    asset: str,
+    dest: Path,
+    report: Callable[[SetupProgress], None],
+    stage: str,
+    completed_offset: int = 0,
+    overall_total: int | None = None,
+) -> int:
+    """按固定 SHA256 摘要流式下载到 dest（不依赖远端 sums_url，供 Argos NMT 等固定摘要发行包复用）。返回实际字节数。"""
+    expected = expected_sha256_hex.strip().lower()
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            item_total = int(resp.headers.get("content-length") or 0)
+            total_for_progress = overall_total if overall_total is not None else item_total
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_bytes():
+                    fh.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    total_done = completed_offset + done
+                    report(
+                        SetupProgress(
+                            completed_bytes=total_done,
+                            total_bytes=total_for_progress or None,
+                            percent=percent(total_done, total_for_progress),
+                            stage=stage,
+                        )
+                    )
+    except httpx.HTTPError as exc:
+        dest.unlink(missing_ok=True)
+        raise LogicError(ErrorCode.dependency_failed, f"下载 {asset} 失败: {exc}") from exc
+    if digest.hexdigest() != expected:
+        dest.unlink(missing_ok=True)
+        raise LogicError(ErrorCode.dependency_failed, f"{asset} 的 sha256 与预期摘要不一致，已拒绝安装")
+    return done
+
+
 def download_verified(
     client: httpx.Client,
     *,
@@ -174,24 +218,18 @@ def download_verified(
         sums = client.get(sums_url)
         sums.raise_for_status()
         expected = expected_sha256(sums.text, asset)
-        digest = hashlib.sha256()
-        with client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length") or 0)
-            done = 0
-            with dest.open("wb") as fh:
-                for chunk in resp.iter_bytes():
-                    fh.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    report(SetupProgress(completed_bytes=done, total_bytes=total or None, percent=percent(done, total),
-                                         stage=stage))
     except httpx.HTTPError as exc:
         dest.unlink(missing_ok=True)
         raise LogicError(ErrorCode.dependency_failed, f"下载 {asset} 失败: {exc}") from exc
-    if digest.hexdigest() != expected:
-        dest.unlink(missing_ok=True)
-        raise LogicError(ErrorCode.dependency_failed, f"{asset} 的 sha256 与官方清单不一致，已拒绝安装")
+    download_verified_sha256(
+        client,
+        url=url,
+        expected_sha256_hex=expected,
+        asset=asset,
+        dest=dest,
+        report=report,
+        stage=stage,
+    )
 
 
 def extract_archive(archive: Path, asset: str, dest_dir: Path, *, run: Runner = subprocess.run) -> None:
@@ -216,6 +254,7 @@ __all__ = [
     "build_release_proxy_mounts",
     "create_release_client",
     "download_verified",
+    "download_verified_sha256",
     "expected_sha256",
     "extract_archive",
     "percent",

@@ -213,8 +213,33 @@ def test_real_chain_cpu_to_cuda_upgrade_stops_replaces_and_restarts_asr(tmp_path
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     paths = default_app_paths(env)
-    # 安装假 Ollama + 初始 CPU 假 ASR + 假 uv（不触网，真实执行 asr_runtime_cleanup 与 manifest.json 写入）
+    # 安装假 Ollama + 初始 CPU 假 ASR + 预置最小有效 NMT 模型 + 假 uv（不触网，真实执行 asr_runtime_cleanup 与 manifest.json 写入）
     _install_fakes(paths)
+    import struct
+    import sentencepiece as spm  # type: ignore[import-not-found]
+
+    sp_dir = tmp_path / "sp-seed"
+    sp_dir.mkdir(parents=True, exist_ok=True)
+    corpus = sp_dir / "corpus.txt"
+    corpus.write_text("hello world\n你好世界\n", encoding="utf-8")
+    spm.SentencePieceTrainer.train(
+        input=str(corpus),
+        model_prefix=str(sp_dir / "sp"),
+        vocab_size=16,
+        character_coverage=1.0,
+        model_type="char",
+        minloglevel=2,
+    )
+    sp_bytes = (sp_dir / "sp.model").read_bytes()
+    spec_name = b"TransformerBase\x00"
+    ct2_bin = struct.pack("<IH", 6, len(spec_name)) + spec_name + b"\x00" * 16
+    for pair in ("en_zh", "zh_en"):
+        pdir = paths.nmt_models_dir / pair
+        (pdir / "model").mkdir(parents=True, exist_ok=True)
+        (pdir / "sentencepiece.model").write_bytes(sp_bytes)
+        (pdir / "model" / "model.bin").write_bytes(ct2_bin)
+        (pdir / "model" / "config.json").write_text('{"model_type":"TransformerBase"}', encoding="utf-8")
+        (pdir / "model" / "shared_vocabulary.json").write_text('["<blank>","<s>","</s>"]', encoding="utf-8")
     paths.uv_dir.mkdir(parents=True, exist_ok=True)
     fake_uv = paths.uv_dir / "uv"
     fake_uv.write_text(FAKE_UV_SCRIPT.format(python=sys.executable), encoding="utf-8")
@@ -300,7 +325,7 @@ def test_real_chain_cpu_to_cuda_upgrade_stops_replaces_and_restarts_asr(tmp_path
             "一键装齐升级达到终态",
         )
         assert done["install_all"]["state"] == "done", done["install_all"]
-        assert done["install_all"]["steps"][3]["state"] == "done"
+        assert done["install_all"]["steps"][4]["state"] == "done"
         assert json.loads(paths.asr_manifest.read_text(encoding="utf-8"))["variant"] == "cuda"
 
         restarted = _wait_until(

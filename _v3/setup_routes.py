@@ -1,4 +1,4 @@
-"""设置页 API：真实状态检查、一键装齐、手机局域网入口签发。全部仅本机。"""
+"""设置页 API：真实状态检查、一键装齐、本地 NMT 独立下载、手机局域网入口签发。全部仅本机。"""
 from __future__ import annotations
 
 from fastapi import APIRouter
@@ -9,6 +9,8 @@ from _contracts import (
     LanAccessResponse,
     LogicError,
     SetupCheckResponse,
+    SetupTask,
+    SetupTaskKind,
 )
 from _v3.runtime import Runtime
 
@@ -29,6 +31,11 @@ def build_setup_router(runtime: Runtime) -> APIRouter:
     def setup_install_all() -> InstallAllStatus:
         """开始（或从失败步重试）一键装齐；正在进行时原样返回当前状态，不重复启动。"""
         return _setup().sequence.start()
+
+    @router.post("/api/setup/nmt/download", response_model=SetupTask, status_code=202)
+    def setup_nmt_download() -> SetupTask:
+        """独立下载并校验本地截屏翻译模型（Argos en_zh / zh_en）；下载中再次请求复用当前任务。"""
+        return _setup().tasks.start(SetupTaskKind.nmt_download)
 
     @router.get("/api/v1/lan-access", response_model=LanAccessResponse)
     def lan_access() -> LanAccessResponse:

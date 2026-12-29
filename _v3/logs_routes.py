@@ -20,6 +20,7 @@ from _contracts import (
 from _v3.runtime import Runtime
 
 _STEP_TO_TASK_KIND: dict[InstallStepKind, SetupTaskKind] = {
+    InstallStepKind.nmt_download: SetupTaskKind.nmt_download,
     InstallStepKind.ollama_install: SetupTaskKind.ollama_install,
     InstallStepKind.ollama_pull: SetupTaskKind.ollama_pull,
     InstallStepKind.asr_runtime_install: SetupTaskKind.asr_runtime_install,

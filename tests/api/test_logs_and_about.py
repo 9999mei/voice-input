@@ -89,7 +89,7 @@ def test_logs_list_read_redaction_and_error_codes(tmp_path: Path):
     assert body["log_max_lines"] == 2000
     assert body["allowed_max_lines"] == [500, 2000, 5000]
     names = [s["name"] for s in body["sources"]]
-    assert len(names) == 9 and "setup-asr_download.log" in names and "setup-asr-download.log" not in names
+    assert len(names) == 10 and "setup-nmt_download.log" in names and "setup-asr_download.log" in names and "setup-asr-download.log" not in names
     app_meta = next(s for s in body["sources"] if s["name"] == "app.log")
     assert app_meta["exists"] is True and app_meta["has_error"] is True and app_meta["has_warn"] is True
 
@@ -155,6 +155,28 @@ def test_logs_clear_success_and_active_setup_conflict_dual_check(tmp_path: Path)
     conflict2 = client.delete("/api/v1/logs/setup-asr_download.log", headers=local_headers())
     assert conflict2.status_code == 409 and conflict2.json()["error"] == "conflict"
     assert dl_log.read_text(encoding="utf-8") == "downloading...\n"
+
+    # 5) B5：setup-nmt_download.log 在 nmt_download 任务或 Step 1 运行中均受保护（409 conflict）
+    nmt_log = logs_dir / "setup-nmt_download.log"
+    nmt_log.write_text("nmt downloading...\n", encoding="utf-8")
+    running_nmt = task(SetupTaskState.running, "NMT 下载中", kind=SetupTaskKind.nmt_download)
+    runtime.setup = build_setup(FakeWorld(), {SetupTaskKind.nmt_download: running_nmt})
+    c_nmt_task = client.delete("/api/v1/logs/setup-nmt_download.log", headers=local_headers())
+    assert c_nmt_task.status_code == 409 and c_nmt_task.json()["error"] == "conflict"
+    assert nmt_log.read_text(encoding="utf-8") == "nmt downloading...\n"
+
+    steps_nmt = [
+        InstallStep(kind=k, state=InstallStepState.running if k == InstallStepKind.nmt_download else InstallStepState.pending)
+        for k in InstallStepKind
+    ]
+    seq_nmt = InstallAllStatus(state=InstallAllState.running, current=InstallStepKind.nmt_download, steps=steps_nmt)
+    runtime.setup = SimpleNamespace(
+        tasks=SimpleNamespace(latest=lambda _kind: None),
+        sequence=SimpleNamespace(status=lambda: seq_nmt),
+    )
+    c_nmt_seq = client.delete("/api/v1/logs/setup-nmt_download.log", headers=local_headers())
+    assert c_nmt_seq.status_code == 409 and c_nmt_seq.json()["error"] == "conflict"
+    assert nmt_log.read_text(encoding="utf-8") == "nmt downloading...\n"
 
 
 def test_diagnostic_summary_and_about_routes_redaction_and_uninjected_failure(tmp_path: Path):

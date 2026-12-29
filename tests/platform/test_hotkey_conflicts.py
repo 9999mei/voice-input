@@ -117,7 +117,6 @@ def test_fifth_hotkey_annotate_conflict_duplicate_and_production_scan(tmp_path: 
         run=fake_run(base_table(apps)),
         which=lambda n: f"/usr/bin/{n}",
         portal_version=lambda _i: (1, None),
-        ocr_languages=lambda: ["eng", "chi_sim", "chi_tra"],
         keyboard_devices=lambda: [],
     )
     service = _setup_service(paths, ProductionEndpoints(), adapters, ConfigStore(paths.config), ComponentRegistry())

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from _contracts import ErrorCode, InstallAllStatus, LogicError, SetupCapability, SetupTask, SetupTaskKind
+from _nmt import NmtModelsProbe
 from _v3.component_routes import ComponentRegistry
 from _v3.runtime_install import AsrHardwareProbe
 from _v3.setup_probe import AsrWeightsProbe, OllamaProbe, probe_capabilities
@@ -18,12 +19,16 @@ class FakeWorld:
     session: str = "wayland"
     ollama: OllamaProbe = field(default_factory=lambda: OllamaProbe(True, True, "0.40.16", False, None, None))
     weights: AsrWeightsProbe = field(default_factory=lambda: AsrWeightsProbe(False, 0, ("config.json",)))
+    nmt: NmtModelsProbe = field(
+        default_factory=lambda: NmtModelsProbe(complete=False, pair_dirs={}, missing_pairs=("en_zh", "zh_en"), bytes_on_disk=0)
+    )
     tools: dict[str, str] = field(default_factory=lambda: {"xclip": "/usr/bin/xclip"})
     portals: dict[str, int] = field(default_factory=lambda: {
         "org.freedesktop.portal.Screenshot": 2,
         "org.freedesktop.portal.GlobalShortcuts": 1,
     })
-    langs: list[str] = field(default_factory=lambda: ["eng", "chi_sim", "chi_tra", "osd"])
+    ocr_ready: bool = True
+    ocr_detail: str = "内置模型就绪（PP-OCRv6_det_small.onnx / PP-OCRv6_rec_small.onnx）"
     keyboards: list[str] | Exception = field(default_factory=lambda: ["/dev/input/event5"])
     asr_variant: str | None | Exception = None
     asr_hardware: AsrHardwareProbe | Exception | None = None
@@ -33,8 +38,21 @@ class FakeWorld:
             session=session,
             which=self.tools.get,
             portal_version=lambda iface: (self.portals.get(iface), None if iface in self.portals else "fixture: 无此接口"),
-            ocr_languages=lambda: list(self.langs),
             keyboard_devices=self._keyboards,
+            ocr_probe=lambda: SetupCapability(
+                id="ocr_engine",
+                label="本地 OCR 引擎 (RapidOCR)",
+                available=self.ocr_ready,
+                required=True,
+                detail=self.ocr_detail,
+            ),
+            nmt_probe=lambda: SetupCapability(
+                id="nmt_models",
+                label="本地截屏翻译模型 (NMT)",
+                available=self.nmt.complete,
+                required=False,
+                detail="en_zh / zh_en 模型就绪" if self.nmt.complete else "缺少本地截屏翻译模型",
+            ),
         )
 
     def _keyboards(self) -> list[str]:
@@ -59,6 +77,7 @@ class FakeWorld:
             ollama=lambda: self.ollama,
             asr_weights=lambda: self.weights,
             capabilities=self.capabilities,
+            nmt=lambda: self.nmt,
             asr_variant=self._asr_variant if self.asr_variant is not None else None,
             asr_hardware=self._asr_hardware if self.asr_hardware is not None else None,
         )

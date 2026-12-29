@@ -193,8 +193,9 @@ def test_read_log_tail_normalization_crlf_inline_cr_nul_ansi_and_truncation(tmp_
 
 
 def test_canonical_allowlist_and_legacy_filename_rejected(tmp_path: Path):
-    assert len(CANONICAL_LOG_SOURCES) == 9
+    assert len(CANONICAL_LOG_SOURCES) == 10
     names = [name for name, _ in CANONICAL_LOG_SOURCES]
+    assert "setup-nmt_download.log" in names
     assert "setup-asr_download.log" in names
     assert "setup-asr-download.log" not in names
 

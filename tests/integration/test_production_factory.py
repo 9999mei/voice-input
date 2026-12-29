@@ -145,10 +145,71 @@ class WorkerSpy:
         return SimpleNamespace(pid=999_999, returncode=None, poll=lambda: None)
 
 
+def _seed_valid_nmt_models(models_dir: Path, tmp_dir: Path) -> None:
+    """在隔离目录生成通过 validate_nmt_pair_dir 校验的最小 en_zh / zh_en 模型文件，避免测试触网下载。"""
+    import struct
+    import sentencepiece as spm  # type: ignore[import-not-found]
+
+    sp_dir = tmp_dir / "sp-seed"
+    sp_dir.mkdir(parents=True, exist_ok=True)
+    sp_model = sp_dir / "sp.model"
+    if not sp_model.is_file():
+        corpus = sp_dir / "corpus.txt"
+        corpus.write_text("hello world\n你好世界\n本地翻译测试\n", encoding="utf-8")
+        spm.SentencePieceTrainer.train(
+            input=str(corpus),
+            model_prefix=str(sp_dir / "sp"),
+            vocab_size=24,
+            character_coverage=1.0,
+            model_type="char",
+            minloglevel=2,
+        )
+    sp_bytes = sp_model.read_bytes()
+    spec_name = b"TransformerBase\x00"
+    ct2_bin = struct.pack("<IH", 6, len(spec_name)) + spec_name + b"\x00" * 16
+    for pair in ("en_zh", "zh_en"):
+        pdir = models_dir / pair
+        (pdir / "model").mkdir(parents=True, exist_ok=True)
+        (pdir / "sentencepiece.model").write_bytes(sp_bytes)
+        (pdir / "model" / "model.bin").write_bytes(ct2_bin)
+        (pdir / "model" / "config.json").write_text('{"model_type":"TransformerBase"}', encoding="utf-8")
+        (pdir / "model" / "shared_vocabulary.json").write_text('["<blank>","<s>","</s>"]', encoding="utf-8")
+
+
+class _FakeNmtBackend:
+    def __init__(self, pair: str, calls: list[tuple[str, list[str]]]) -> None:
+        self.pair = pair
+        self.calls = calls
+
+    def encode_pieces(self, text: str) -> list[str]:
+        return [f"\u2581{tok}" for tok in text.split()] or ["\u2581"]
+
+    def translate_tokens(
+        self,
+        source_batch: list[list[str]],
+        *,
+        beam_size: int,
+        max_decoding_length: int,
+        max_batch_size: int,
+    ) -> list[list[str]]:
+        del beam_size, max_decoding_length, max_batch_size
+        decoded = ["".join(p).replace("\u2581", " ").strip() for p in source_batch]
+        self.calls.append((self.pair, decoded))
+        return [[f"\u2581nmt({self.pair}):{t}"] for t in decoded]
+
+
 @pytest.fixture
 def world(tmp_path: Path):
+    from _nmt import LocalNmtEngine
+
     paths = _paths_for(tmp_path / "prod-root")
     _seed(paths)
+    _seed_valid_nmt_models(paths.nmt_models_dir, tmp_path)
+    nmt_calls: list[tuple[str, list[str]]] = []
+    fake_nmt = LocalNmtEngine(
+        (paths.nmt_models_dir, paths.bundled_nmt_models_dir),
+        backend_factory=lambda pair, _dir: _FakeNmtBackend(pair, nmt_calls),
+    )
     services = FakeServices()
     run = FakeRun(services)
     workers = WorkerSpy()
@@ -159,7 +220,7 @@ def world(tmp_path: Path):
         popen=workers,
         which=lambda name: f"/usr/bin/{name}" if name in ("xclip", "nvidia-smi") else None,
         portal_version=lambda iface: (1, None),
-        ocr_languages=lambda: ["eng", "chi_sim", "chi_tra"],
+        nmt_engine=fake_nmt,
         keyboard_devices=lambda: ["/dev/input/event5"],  # Wayland 环境：不碰真实输入设备
         list_ips=lambda: ["192.168.10.20"],
         list_audio_inputs=lambda: AudioInputListResponse(
@@ -173,7 +234,7 @@ def world(tmp_path: Path):
     app = create_app(runtime, static_v3=STATIC_V3)
     client = TestClient(app, client=("127.0.0.1", 50000), base_url="https://127.0.0.1:17945")
     yield {"runtime": runtime, "client": client, "services": services, "run": run, "paths": paths,
-           "adapters": adapters, "workers": workers, "runners": runners}
+           "adapters": adapters, "workers": workers, "runners": runners, "nmt_calls": nmt_calls}
     client.close()
 
 
@@ -203,7 +264,7 @@ def test_config_migrated_keeps_user_fields_and_hides_secrets(world):
     assert "fixture-secret" not in json.dumps(view) and view["ollama_model"] == "qwen3.5:4b"
     assert "translate_target_lang" not in view
     assert view["translate_lang_pair"] == "zh-en" and view["translate_auto_enabled"] is True
-    assert view["ui_theme"] == "light" and view["audio_input_device"] == ""
+    assert view["ui_theme"] == "system" and view["audio_input_device"] == ""
 
 
 def test_real_adapters_drive_from_audio_polish_and_queue(world):
@@ -342,11 +403,12 @@ def test_real_translate_and_translate_blocks_adapters_wire_new_contract(world):
             lines=[OcrTextLine(bbox=(0, 24, 40, 20), text="42%")],
         ),
     ]
+    ollama_before = len(world["services"].chat_payloads)
     out = world["runtime"].translate_blocks(blocks, source_lang="zh", target_lang="en", lang_pair="zh-en")
-    assert [b.translated_text for b in out] == ["tr:你好世界", "42%"]
-    batch_payload = world["services"].chat_payloads[-1]
-    assert "源语言: 中文" in batch_payload["messages"][-1]["content"]
-    assert "目标语言: 英文" in batch_payload["messages"][-1]["content"]
+    assert [b.translated_text for b in out] == ["nmt(zh_en):你好世界", "42%"]
+    # 截屏分块翻译走本地 NMT，与 Ollama 彻底解耦
+    assert len(world["services"].chat_payloads) == ollama_before
+    assert world["nmt_calls"] == [("zh_en", ["你好世界"])]
 
 
 def test_production_setup_worker_uses_internal_flag_when_frozen(world, monkeypatch):
@@ -391,7 +453,6 @@ def test_production_setup_and_lan_dispatch_for_windows_and_macos(tmp_path):
         environ={},
         run=win_run,
         which=lambda _n: None,
-        ocr_languages=lambda: ["chi_sim", "chi_tra", "eng"],
         http_transport=httpx.MockTransport(services),
     )
     win_rt = compose_production_runtime(paths=win_paths, token=FAKE_TOKEN, adapters=win_adapters, endpoints=ENDPOINTS)
@@ -399,7 +460,7 @@ def test_production_setup_and_lan_dispatch_for_windows_and_macos(tmp_path):
         chk = c.get("/api/setup/check").json()
         assert chk["session_type"] == "windows"
         cap_ids = {cap["id"] for cap in chk["capabilities"]}
-        assert {"win32_input", "win32_capture", "win32_hotkeys", "ocr_chi_sim", "ocr_chi_tra", "ocr_eng"} <= cap_ids
+        assert {"win32_input", "win32_capture", "win32_hotkeys", "ocr_engine", "nmt_models"} <= cap_ids
         assert cap_ids.isdisjoint(linux_only_caps)
 
         lan = c.get("/api/v1/lan-access")
@@ -434,7 +495,6 @@ def test_production_setup_and_lan_dispatch_for_windows_and_macos(tmp_path):
         environ={},
         run=mac_run,
         which=lambda _n: None,
-        ocr_languages=lambda: ["chi_sim", "chi_tra", "eng"],
         http_transport=httpx.MockTransport(services),
     )
     mac_rt = compose_production_runtime(paths=mac_paths, token=FAKE_TOKEN, adapters=mac_adapters, endpoints=ENDPOINTS)
@@ -442,7 +502,7 @@ def test_production_setup_and_lan_dispatch_for_windows_and_macos(tmp_path):
         chk = c.get("/api/setup/check").json()
         assert chk["session_type"] == "macos"
         cap_ids = {cap["id"] for cap in chk["capabilities"]}
-        assert {"macos_accessibility", "macos_screen_recording", "clipboard", "ocr_chi_sim", "ocr_chi_tra", "ocr_eng"} <= cap_ids
+        assert {"macos_accessibility", "macos_screen_recording", "clipboard", "ocr_engine", "nmt_models"} <= cap_ids
         assert cap_ids.isdisjoint(linux_only_caps)
 
         lan = c.get("/api/v1/lan-access")
@@ -537,6 +597,7 @@ def test_setup_worker_real_loopback_ollama_pull_fakeip_chain(tmp_path: Path):
         app, paths = build_production_app(environ=env)
         # 仅演练第 3 步 ollama_pull：预置已安装的二进制与 ASR 权重使其他步骤跳过
         paths.ollama_binary.parent.mkdir(parents=True, exist_ok=True)
+        _seed_valid_nmt_models(paths.nmt_models_dir, root)
         paths.ollama_binary.write_text("#!/bin/sh\n", encoding="utf-8")
         paths.ollama_binary.chmod(0o755)
         paths.asr_manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -574,7 +635,7 @@ def test_setup_worker_real_loopback_ollama_pull_fakeip_chain(tmp_path: Path):
         # 路径 1：首次 Fake-IP 拦截 → 真实 setup_worker 经 OVI_PORT_OLLAMA 自动 insecure 重试成功
         ok_check, ok_paths = _run_install_all(tmp_path / "loopback-ok", port)
         assert ok_check["install_all"]["state"] == "done"
-        assert ok_check["install_all"]["steps"][2]["state"] == "done"
+        assert ok_check["install_all"]["steps"][3]["state"] == "done"
         assert ok_check["ollama"]["model_status"] == "ready"
         assert state["pulls"] == [
             {"model": "qwen3.5:4b", "stream": True},
@@ -589,10 +650,10 @@ def test_setup_worker_real_loopback_ollama_pull_fakeip_chain(tmp_path: Path):
         state["pulls"] = []
         fail_check, fail_paths = _run_install_all(tmp_path / "loopback-fail", port)
         assert fail_check["install_all"]["state"] == "failed"
-        assert fail_check["install_all"]["steps"][2]["state"] == "failed"
+        assert fail_check["install_all"]["steps"][3]["state"] == "failed"
         assert fail_check["ollama"]["model_status"] == "failed"
         err_msg = fail_check["ollama"]["message"]
-        assert err_msg == fail_check["install_all"]["steps"][2]["message"]
+        assert err_msg == fail_check["install_all"]["steps"][3]["message"]
         assert "Fake-IP" in err_msg and "超时" in err_msg
         assert f"OLLAMA_HOST=127.0.0.1:{port} ollama pull --insecure qwen3.5:4b" in err_msg
         assert "X-Amz-" not in err_msg and "https://" not in err_msg
@@ -890,7 +951,8 @@ raise SystemExit(2)
     gate1 = root1 / "release-pip"
     env_dump1 = root1 / "uv-env.json"
     _write_uv_stub(paths1.uv_dir / "uv", gate_file=gate1, env_dump=env_dump1)
-    # 预置其他步骤为已就绪，确保一键装齐直达 Step 4 asr_runtime_install
+    # 预置其他步骤为已就绪，确保一键装齐直达 Step 5 asr_runtime_install
+    _seed_valid_nmt_models(paths1.nmt_models_dir, root1)
     paths1.ollama_binary.parent.mkdir(parents=True, exist_ok=True)
     paths1.ollama_binary.write_text("#!/bin/sh\n", encoding="utf-8")
     paths1.ollama_binary.chmod(0o755)
@@ -918,23 +980,23 @@ raise SystemExit(2)
             assert client.post("/api/v1/components", json=report, headers=H).status_code == 202
             assert client.post("/api/setup/install-all", headers=H).status_code == 202
 
-            def _step4_live():
+            def _step5_live():
                 chk = client.get("/api/setup/check").json()
-                step4 = chk["install_all"]["steps"][3]
-                prog = step4.get("progress") or {}
+                step5 = chk["install_all"]["steps"][4]
+                prog = step5.get("progress") or {}
                 if (
-                    step4["state"] == "running"
+                    step5["state"] == "running"
                     and (prog.get("completed_bytes") or 0) >= 256 * 1024
                     and "torch (2.7GiB)" in (prog.get("stage") or "")
                 ):
-                    return step4
+                    return step5
                 return None
 
-            live_step4 = _wait_until(_step4_live)
-            prog = live_step4["progress"]
+            live_step5 = _wait_until(_step5_live)
+            prog = live_step5["progress"]
             assert prog["percent"] is None and prog["total_bytes"] is None
             assert prog["completed_bytes"] >= 256 * 1024
-            assert "torch (2.7GiB)" in live_step4["message"]
+            assert "torch (2.7GiB)" in live_step5["message"]
             # 运行中日志已实时落盘且不含代理密码
             live_log = log1.read_text(encoding="utf-8")
             assert "Downloading torch (2.7GiB)" in live_log
@@ -948,7 +1010,7 @@ raise SystemExit(2)
                 and c
             )
             assert done_chk["install_all"]["state"] == "done"
-            assert done_chk["install_all"]["steps"][3]["state"] == "done"
+            assert done_chk["install_all"]["steps"][4]["state"] == "done"
             assert paths1.asr_manifest.is_file()
             assert json.loads(paths1.asr_manifest.read_text(encoding="utf-8"))["variant"] == "cpu"
             seen_env = json.loads(env_dump1.read_text(encoding="utf-8"))

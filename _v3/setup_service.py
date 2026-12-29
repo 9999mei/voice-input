@@ -16,6 +16,7 @@ from _contracts import (
     ComponentStatus,
     InstallAllState,
     InstallStepKind,
+    NmtSetupStatus,
     OllamaSetupStatus,
     SetupCapability,
     SetupCheckResponse,
@@ -24,6 +25,7 @@ from _contracts import (
     SetupTaskKind,
     SetupTaskState,
 )
+from _nmt import NmtModelsProbe
 from _v3.component_routes import ComponentRegistry
 from _v3.runtime_install import AsrHardwareProbe
 from _v3.setup_probe import AsrWeightsProbe, OllamaProbe
@@ -57,6 +59,7 @@ class SetupProbes:
     ollama: Callable[[], OllamaProbe]
     asr_weights: Callable[[], AsrWeightsProbe]
     capabilities: Callable[[str], list[SetupCapability]]
+    nmt: Callable[[], NmtModelsProbe] | None = None
     asr_variant: Callable[[], str | None] | None = None
     asr_hardware: Callable[[], AsrHardwareProbe] | None = None
 
@@ -120,10 +123,49 @@ class SetupService:
             session_type=session,
             asr=self._asr_status(),
             ollama=self._ollama_status(),
+            nmt=self._nmt_status(),
             capabilities=self._probes.capabilities(session),
             components=self._components.snapshot(),
             install_all=self.sequence.status(),
         )
+
+    def _nmt_status(self) -> NmtSetupStatus:
+        probe = (
+            self._probes.nmt()
+            if self._probes.nmt is not None
+            else NmtModelsProbe(complete=False, pair_dirs={}, missing_pairs=("en_zh", "zh_en"), bytes_on_disk=0)
+        )
+        download = self.tasks.latest(SetupTaskKind.nmt_download)
+        common = dict(
+            models_present=probe.complete,
+            missing_pairs=list(probe.missing_pairs),
+            size_label=size_label(probe.bytes_on_disk),
+        )
+        if _running(download):
+            return NmtSetupStatus(
+                status=SetupComponentState.downloading,
+                progress=download.progress,
+                message=download.message,
+                **common,
+            )
+        if probe.complete:
+            return NmtSetupStatus(
+                status=SetupComponentState.ready,
+                message="本地截屏翻译模型已就绪（en_zh / zh_en）",
+                **common,
+            )
+        if _failed(download):
+            return NmtSetupStatus(
+                status=SetupComponentState.failed,
+                message=download.message,
+                **common,
+            )
+        if probe.corrupt_pairs:
+            details = "；".join(f"{pair}：{reason}" for pair, reason in probe.corrupt_pairs.items())
+            msg = f"本地截屏翻译模型损坏（{details}），请重新下载"
+        else:
+            msg = "本地截屏翻译模型未下载（缺少 " + " / ".join(probe.missing_pairs) + "）"
+        return NmtSetupStatus(status=SetupComponentState.missing, message=msg, **common)
 
     def _asr_device_label(self) -> str | None:
         """只读解析当前运行环境与硬件可升级/旧驱动提示，吸收损坏清单与硬件探测异常，永不抛出 500。"""

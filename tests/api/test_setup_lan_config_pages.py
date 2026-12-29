@@ -95,7 +95,10 @@ def test_setup_check_reports_missing_and_wayland_portal(tmp_path):
     assert caps["portal_shortcuts"]["available"]
     assert "maim" not in caps
     assert caps["xclip"]["available"] and not caps["notify-send"]["available"]
-    assert caps["ocr_chi_sim"]["available"] and not caps["ocr_jpn"]["available"] and not caps["ocr_jpn"]["required"]
+    assert caps["ocr_engine"]["available"] and caps["ocr_engine"]["required"]
+    assert caps["nmt_models"]["available"] is False and caps["nmt_models"]["required"] is False
+    assert body["nmt"]["status"] == "missing"
+    assert body["nmt"]["missing_pairs"] == ["en_zh", "zh_en"]
 
 
 def test_setup_check_x11_and_unknown_session(tmp_path):
@@ -208,7 +211,8 @@ def test_config_api_never_returns_legacy_secrets(tmp_path):
     assert "fixture-secret" not in json.dumps(got) and "baidu_appkey" not in got and "whisper_model" not in got
     assert "translate_target_lang" not in got
     assert got["translate_lang_pair"] == "zh-en" and got["translate_auto_enabled"] is True
-    assert got["ui_theme"] == "light" and got["audio_input_device"] == ""
+    assert got["ui_theme"] == "system" and got["audio_input_device"] == ""
+    assert "ocr_preprocess_presets" not in got and "ocr_preprocess_starter_templates" not in got
     saved = client.post(
         "/api/v1/config",
         json={
@@ -255,62 +259,33 @@ def test_config_api_never_returns_legacy_secrets(tmp_path):
     assert bad_cap.status_code == 400 and bad_cap.json()["error"] == "invalid_request"
 
 
-def test_config_api_ocr_preprocess_presets_roundtrip_and_readable_400_message(tmp_path):
+def test_config_api_rejects_removed_ocr_presets_and_supports_system_theme(tmp_path):
     runtime, app = _app(tmp_path)
     client = local_client(app)
 
-    initial = client.get("/api/v1/config").json()
-    assert initial["ocr_preprocess_presets"] == []
-    starters = initial["ocr_preprocess_starter_templates"]
-    assert [s["key"] for s in starters] == ["dark_invert", "low_contrast", "strong_binary"]
-
-    # 保存 3 条启用预设并落盘往返
-    three_enabled = [
-        {"id": f"p-{idx}", "name": s["suggested_name"], "enabled": True, **s["params"]}
-        for idx, s in enumerate(starters, start=1)
-    ]
-    saved = client.post(
-        "/api/v1/config",
-        json={"ocr_preprocess_presets": three_enabled},
-        headers=local_headers(),
-    )
-    assert saved.status_code == 200, saved.text
-    assert [p["id"] for p in saved.json()["ocr_preprocess_presets"]] == ["p-1", "p-2", "p-3"]
+    # 磁盘残留旧 ocr_preprocess_presets 不影响读取，且不暴露在 AppConfigView 中
     disk = json.loads(runtime.config.path.read_text(encoding="utf-8"))
-    assert len(disk["ocr_preprocess_presets"]) == 3
+    disk["ocr_preprocess_presets"] = [{"id": "old", "name": "旧预设", "enabled": True}]
+    runtime.config.path.write_text(json.dumps(disk), encoding="utf-8")
 
-    # 启用第 4 条 → 400 invalid_request，且 ErrorBody.message 透出具体中文原因并保留 details.errors
-    four_enabled = [*three_enabled, {"id": "p-4", "name": "第四条", "enabled": True}]
-    over = client.post(
+    initial = client.get("/api/v1/config").json()
+    assert initial["ui_theme"] == "system"
+    assert "ocr_preprocess_presets" not in initial
+    assert "ocr_preprocess_starter_templates" not in initial
+
+    # 拒绝写入已删 ocr_preprocess_presets（400 invalid_request）
+    rejected = client.post(
         "/api/v1/config",
-        json={"ocr_preprocess_presets": four_enabled},
+        json={"ocr_preprocess_presets": []},
         headers=local_headers(),
     )
-    assert over.status_code == 400
-    over_body = over.json()
-    assert over_body["error"] == "invalid_request"
-    assert "最多同时启用 3 个预处理预设" in over_body["message"]
-    assert over_body["details"]["errors"]
+    assert rejected.status_code == 400 and rejected.json()["error"] == "invalid_request"
 
-    # 重复 id → 400 invalid_request 且透出可读中文原因
-    dup = client.post(
-        "/api/v1/config",
-        json={"ocr_preprocess_presets": [three_enabled[0], three_enabled[0]]},
-        headers=local_headers(),
-    )
-    assert dup.status_code == 400
-    assert dup.json()["error"] == "invalid_request"
-    assert "不能重复" in dup.json()["message"]
-
-    # 越界参数 → 400 invalid_request 且保留 details.errors
-    bad_range = client.post(
-        "/api/v1/config",
-        json={"ocr_preprocess_presets": [{"id": "p-bad", "name": "越界", "enabled": True, "contrast": 9.5}]},
-        headers=local_headers(),
-    )
-    assert bad_range.status_code == 400
-    assert bad_range.json()["error"] == "invalid_request"
-    assert bad_range.json()["details"]["errors"]
+    # system / light / dark 三态主题切换往返
+    for mode in ("dark", "light", "system"):
+        saved = client.post("/api/v1/config", json={"ui_theme": mode}, headers=local_headers())
+        assert saved.status_code == 200 and saved.json()["ui_theme"] == mode
+        assert json.loads(runtime.config.path.read_text(encoding="utf-8"))["ui_theme"] == mode
 
 
 # ---------------------------------------------------------------- audio inputs
@@ -381,13 +356,32 @@ def test_audio_inputs_route_mount_success_empty_and_single_track_503(tmp_path):
 def test_pages_come_only_from_static_v3(tmp_path):
     _rt, app = _app(tmp_path)
     client = local_client(app)
-    for url, name in (("/", "index.html"), ("/setup", "index.html"), ("/voice", "voice.html")):
-        res = client.get(url)
-        assert res.status_code == 200, url
-        assert res.content == (STATIC_V3 / name).read_bytes()
-        assert res.headers["referrer-policy"] == "no-referrer"
-        assert b"Whisper" not in res.content and "百度".encode() not in res.content
-    assert client.get("/").content == client.get("/setup").content
+
+    # 1) /voice 为局域网手机页，不读桌面私有主题，逐字节直出 static/v3/voice.html
+    voice = client.get("/voice")
+    assert voice.status_code == 200
+    assert voice.content == (STATIC_V3 / "voice.html").read_bytes()
+    assert voice.headers["referrer-policy"] == "no-referrer"
+    assert b"v3-initial-bg" not in voice.content
+
+    # 2) / 与 /setup 为桌面页，服务端直出 data-theme / data-theme-pref 及匹配底色内联样式（零白闪）
+    for theme_pref, expected_eff, expected_bg in (
+        ("dark", "dark", "#0d1117"),
+        ("light", "light", "#f4f6fa"),
+    ):
+        assert client.post("/api/v1/config", json={"ui_theme": theme_pref}, headers=local_headers()).status_code == 200
+        root_res = client.get("/")
+        setup_res = client.get("/setup")
+        assert root_res.status_code == 200 and setup_res.status_code == 200
+        assert root_res.content == setup_res.content
+        html = root_res.text
+        assert f'<html lang="zh-CN" data-theme="{expected_eff}" data-theme-pref="{theme_pref}">' in html
+        assert f'<style id="v3-initial-bg">html,body{{background:{expected_bg};color-scheme:{expected_eff};}}</style>' in html
+        assert root_res.headers["referrer-policy"] == "no-referrer"
+        assert "Whisper" not in html and "百度" not in html
+        # 切换桌面主题绝不影响局域网 /voice
+        assert client.get("/voice").content == (STATIC_V3 / "voice.html").read_bytes()
+
     for removed in ("/overlay-status", "/overlay-translate"):
         assert client.get(removed).status_code == 404, removed
     js_res = client.get("/js/business/http.js")
@@ -461,22 +455,18 @@ def test_openapi_snapshot_is_the_generated_document(tmp_path):
     assert snapshot == generated, "static/v3/openapi.json 必须由 scripts/gate.py --write-openapi-snapshot 生成"
     assert "/api/v1/lan-access" in snapshot["paths"]
     assert "/api/v1/audio-inputs" in snapshot["paths"]
-    assert "/api/v1/ocr/preview" in snapshot["paths"]
+    assert "/api/v1/ocr/preview" not in snapshot["paths"]
+    assert "/api/setup/nmt/download" in snapshot["paths"]
     assert "/api/setup/install-all" in snapshot["paths"] and "/api/setup/tasks" not in snapshot["paths"]
     for schema in (
         "SetupCheckResponse",
+        "NmtSetupStatus",
         "InstallAllStatus",
         "LanAccessResponse",
         "AppConfigView",
         "AppConfigUpdate",
         "AudioInputDevice",
         "AudioInputListResponse",
-        "OcrPreprocessParams",
-        "OcrPreprocessPreset",
-        "OcrPreprocessStarterTemplate",
-        "OcrAttemptSummary",
-        "OcrRunMeta",
-        "OcrPreprocessPreviewResponse",
     ):
         assert schema in snapshot["components"]["schemas"]
     assert TEST_TOKEN not in json.dumps(snapshot)

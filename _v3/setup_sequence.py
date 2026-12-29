@@ -1,14 +1,16 @@
-"""一键装齐（业务层）：按固定五步编排既有安装任务与组件事实，不实现下载/安装本身。
+"""一键装齐（业务层）：按固定六步编排既有安装任务与组件事实，不实现下载/安装本身。
 
-① ollama_install（已有程序 → skipped）→ ② wait_ollama（看护层报 ollama=running → done；stopped → failed；
-120s 未运行 → failed）→ ③ ollama_pull（已有模型 → skipped）→ ④ asr_runtime_install（复用运行中 worker → 实时硬件探测
+① nmt_download（本地截屏翻译模型 en_zh/zh_en 齐全 → skipped；置首不扩大 ASR 停服窗口）
+→ ② ollama_install（已有程序 → skipped）→ ③ wait_ollama（看护层报 ollama=running → done；stopped → failed；
+120s 未运行 → failed）→ ④ ollama_pull（已有模型 → skipped）→ ⑤ asr_runtime_install（复用运行中 worker → 实时硬件探测
 → 有效清单且变体匹配跳过 → 磁盘预算预检 → 若磁盘有旧环境则先幂等停 ASR 释放锁 → 启 worker → 失败自动 retry 恢复）
-→ ⑤ asr_download（权重完整 → skipped）→ 落盘 done 前对 UPGRADE_STOP_REASON 幂等发 retry 重拉起 ASR。
-状态持久化到 install_all.json；服务端启动时若为 running 即在锁内置 _runner_active 后恢复。
+→ ⑥ asr_download（权重完整 → skipped）→ 落盘 done 前对 UPGRADE_STOP_REASON 幂等发 retry 重拉起 ASR。
+状态持久化到 install_all.json；加载旧 5 步文件时按盘面实况一次性迁移补齐 Step 1 并原子写回，损坏文件安全回落 idle。
 """
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -48,17 +50,27 @@ POLL_S = 1.0
 
 @dataclass(frozen=True)
 class SequenceFacts:
-    """每一步「已具备、跳过」及 Step 4 安全升级所需的只读事实判定。"""
+    """每一步「已具备、跳过」及安全升级所需的只读事实判定。"""
 
     ollama_installed: Callable[[], bool]
     ollama_has_model: Callable[[], bool]
     asr_runtime_installed: Callable[[], bool]
     asr_weights_complete: Callable[[], bool]
+    nmt_models_complete: Callable[[], bool] | None = None
     asr_hardware_probe: Callable[[], AsrHardwareProbe] | None = None
     asr_installed_variant: Callable[[], str | None] | None = None
     asr_runtime_on_disk: Callable[[], bool] | None = None
     asr_disk_shortfall: Callable[[str], str | None] | None = None
     invalidate_hardware_cache: Callable[[], None] | None = None
+
+
+_LEGACY_FIVE_STEP_KINDS: tuple[str, ...] = (
+    InstallStepKind.ollama_install.value,
+    InstallStepKind.wait_ollama.value,
+    InstallStepKind.ollama_pull.value,
+    InstallStepKind.asr_runtime_install.value,
+    InstallStepKind.asr_download.value,
+)
 
 
 def idle_status() -> InstallAllStatus:
@@ -121,7 +133,7 @@ class InstallSequence:
             if self._runner_active:
                 return self._status
             self._runner_active = True
-            self._set(InstallAllStatus(state=InstallAllState.running, current=InstallStepKind.ollama_install,
+            self._set(InstallAllStatus(state=InstallAllState.running, current=InstallStepKind.nmt_download,
                                        steps=idle_status().steps))
             started = self._status
         self._spawn_runner()
@@ -136,13 +148,92 @@ class InstallSequence:
                 self._runner_active = False
             raise
 
+    def _nmt_ready_safe(self) -> bool:
+        if self._facts.nmt_models_complete is None:
+            return False
+        try:
+            return bool(self._facts.nmt_models_complete())
+        except Exception:
+            return False
+
+    def _migrate_legacy_five_step(self, raw: dict) -> InstallAllStatus | None:
+        """一次性显式迁移旧 5 步 install_all.json → 新 6 步（Step 1 = nmt_download），不匹配返回 None。"""
+        raw_steps = raw.get("steps")
+        if not isinstance(raw_steps, list) or len(raw_steps) != len(_LEGACY_FIVE_STEP_KINDS):
+            return None
+        if tuple(step.get("kind") if isinstance(step, dict) else None for step in raw_steps) != _LEGACY_FIVE_STEP_KINDS:
+            return None
+        try:
+            old_steps = [InstallStep.model_validate(item) for item in raw_steps]
+            old_state = InstallAllState(raw.get("state", InstallAllState.idle.value))
+            raw_cur = raw.get("current")
+            old_current = InstallStepKind(raw_cur) if raw_cur is not None else None
+        except ValueError:
+            return None
+
+        nmt_ok = self._nmt_ready_safe()
+        if old_state == InstallAllState.idle:
+            step1 = InstallStep(kind=InstallStepKind.nmt_download, state=InstallStepState.pending)
+            new_state, new_current = InstallAllState.idle, None
+        elif old_state == InstallAllState.done:
+            if nmt_ok:
+                step1 = InstallStep(kind=InstallStepKind.nmt_download, state=InstallStepState.done, message="已具备")
+                new_state, new_current = InstallAllState.done, None
+            else:
+                step1 = InstallStep(
+                    kind=InstallStepKind.nmt_download,
+                    state=InstallStepState.pending,
+                    message="新增本地截屏翻译模型，点击「一键装齐」下载",
+                )
+                new_state, new_current = InstallAllState.idle, None
+        else:
+            # failed / running：按盘面实况补齐 Step 1，保留原状态与 current（running 仍可平滑恢复）
+            step1 = InstallStep(
+                kind=InstallStepKind.nmt_download,
+                state=InstallStepState.done if nmt_ok else InstallStepState.pending,
+                message="已具备" if nmt_ok else "",
+            )
+            new_state, new_current = old_state, old_current
+
+        migrated = InstallAllStatus(state=new_state, current=new_current, steps=[step1, *old_steps])
+        try:
+            atomic_write_bytes(self._file, migrated.model_dump_json().encode("utf-8"), 0o600)
+        except OSError as exc:
+            print(f"[setup_sequence] 迁移旧版 {self._file} 写回失败（已继续使用内存迁移态）：{exc}", file=sys.stderr, flush=True)
+        return migrated
+
     def _load(self) -> InstallAllStatus:
         try:
-            return InstallAllStatus.model_validate(json.loads(self._file.read_text(encoding="utf-8")))
+            raw_text = self._file.read_text(encoding="utf-8")
         except FileNotFoundError:
             return idle_status()
-        except (OSError, ValueError) as exc:
-            raise LogicError(ErrorCode.internal, f"一键装齐状态文件 {self._file} 无法读取：{exc}") from exc
+        except OSError as exc:
+            print(f"[setup_sequence] 无法读取 {self._file}，已安全回落 idle：{exc}", file=sys.stderr, flush=True)
+            return idle_status()
+        try:
+            raw = json.loads(raw_text)
+        except ValueError as exc:
+            print(f"[setup_sequence] 状态文件 {self._file} 非合法 JSON，已安全重置为 idle：{exc}", file=sys.stderr, flush=True)
+            return self._reset_corrupt_state()
+        if not isinstance(raw, dict):
+            print(f"[setup_sequence] 状态文件 {self._file} 根节点非对象，已安全重置为 idle", file=sys.stderr, flush=True)
+            return self._reset_corrupt_state()
+        try:
+            return InstallAllStatus.model_validate(raw)
+        except ValueError as exc:
+            migrated = self._migrate_legacy_five_step(raw)
+            if migrated is not None:
+                return migrated
+            print(f"[setup_sequence] 状态文件 {self._file} 结构损坏，已安全重置为 idle：{exc}", file=sys.stderr, flush=True)
+            return self._reset_corrupt_state()
+
+    def _reset_corrupt_state(self) -> InstallAllStatus:
+        fresh = idle_status()
+        try:
+            atomic_write_bytes(self._file, fresh.model_dump_json().encode("utf-8"), 0o600)
+        except OSError:
+            pass
+        return fresh
 
     def _set(self, status: InstallAllStatus) -> None:
         self._status = status
@@ -330,6 +421,7 @@ class InstallSequence:
 
     def _already_done(self, kind: InstallStepKind) -> bool:
         return {
+            InstallStepKind.nmt_download: self._nmt_ready_safe,
             InstallStepKind.ollama_install: self._facts.ollama_installed,
             InstallStepKind.ollama_pull: self._facts.ollama_has_model,
             InstallStepKind.asr_runtime_install: self._facts.asr_runtime_installed,
