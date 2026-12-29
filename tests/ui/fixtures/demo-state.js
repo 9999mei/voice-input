@@ -242,6 +242,9 @@
         modelStatus: "ready",
         message: ""
       },
+      capabilities: [
+        { id: "ocr_engine", name: "本地 OCR 引擎 (RapidOCR)", available: true, detail: "RapidOCR 常驻内存就绪" }
+      ],
       hotkey_voice: "ctrl+alt+z",
       hotkey_screenshot: "ctrl+alt+x",
       hotkey_ocr: "ctrl+alt+o",

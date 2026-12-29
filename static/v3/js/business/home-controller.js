@@ -228,6 +228,7 @@
       client: client,
       context: context,
       setState: setState,
+      getState: getState,
       isDestroyed: function () { return destroyed; },
       pollInterval: opts.pollInterval,
       setTimeout: opts.setTimeout,
@@ -295,6 +296,7 @@
     function loadAll() {
       if (destroyed) return Promise.resolve();
       var reqId = ++loadReqId;
+      var startThemeReqId = themeReqId;
       var audioReqId = ++audioInputsReqId;
       setupActions.stopPoll();
       if (!context || !context.canCallLocal()) {
@@ -328,7 +330,11 @@
         if (opts.pageOrigin) patch.serviceUrl = String(opts.pageOrigin);
         root.applyConfig(patch, config);
 
-        if ((setupActions.hasInFlightThemeWrites && setupActions.hasInFlightThemeWrites()) || hostThemeLockedByEvent) {
+        if (
+          themeReqId !== startThemeReqId
+          || (setupActions.hasInFlightThemeWrites && setupActions.hasInFlightThemeWrites())
+          || hostThemeLockedByEvent
+        ) {
           delete patch.theme;
           delete patch.themePref;
         } else if (patch.themePref) {
@@ -1107,7 +1113,8 @@
       if (curState.themePref !== nextPref || curState.theme !== nextEff) {
         setState({ themePref: nextPref, theme: nextEff });
       }
-      if (!context || !context.canCallLocal() || curState.connection !== "connected") {
+      /* 加载态（connection==="loading"）client 已就绪，用户主动切主题必须立即落盘，绝不丢写。 */
+      if (!context || !context.canCallLocal() || curState.connection === "disconnected" || curState.connection === "error") {
         return Promise.resolve(null);
       }
       var isCurrent = function () { return !destroyed && reqId === themeReqId; };

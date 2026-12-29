@@ -73,12 +73,22 @@
     return !!(nmt && nmt.status === "ready" && nmt.modelsPresent !== false);
   }
 
-  function findOcrCapability(capabilities) {
-    if (!Array.isArray(capabilities)) return null;
-    for (var i = 0; i < capabilities.length; i += 1) {
-      if (capabilities[i] && capabilities[i].id === "ocr_engine") return capabilities[i];
+  function resolveOcrStatus(state) {
+    if (V3.setupPanel && typeof V3.setupPanel.ocrEngineStatus === "function") {
+      return V3.setupPanel.ocrEngineStatus(state);
     }
-    return null;
+    if (!state || state.connection !== "connected" || !Array.isArray(state.capabilities)) {
+      return { status: "unknown", cap: null };
+    }
+    for (var i = 0; i < state.capabilities.length; i += 1) {
+      var item = state.capabilities[i];
+      if (item && item.id === "ocr_engine") {
+        if (item.available === true) return { status: "ready", cap: item };
+        if (item.available === false) return { status: "failed", cap: item };
+        return { status: "unknown", cap: item };
+      }
+    }
+    return { status: "unknown", cap: null };
   }
 
   function normalizeThemePref(value) {
@@ -655,10 +665,21 @@
       var asr = state.asr || {};
       var ollama = state.ollama || {};
       var nmt = state.nmt || {};
+      var ocrInfo = resolveOcrStatus(state);
       if (conn === "connected") {
-        if (asrReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) {
+        if (asrReady(asr) && ollamaReady(ollama) && nmtReady(nmt) && ocrInfo.status === "ready") {
           connDot.className = "dot ok";
           connText.textContent = "已就绪";
+        } else if (
+          ocrInfo.status === "failed" ||
+          asr.status === "failed" ||
+          ollama.modelStatus === "failed" ||
+          nmt.status === "failed" ||
+          ollama.installed === false ||
+          ollama.running === false
+        ) {
+          connDot.className = "dot err";
+          connText.textContent = "需处理";
         } else {
           connDot.className = "dot warn";
           connText.textContent = "已连接";
@@ -708,11 +729,14 @@
       });
 
       V3.dom.empty(railStatusList);
-      var ocrCap = findOcrCapability(state.capabilities);
-      var ocrDot = !isConnected(state) ? "" : (ocrCap && ocrCap.available === false ? "err" : "ok");
+      var ocrDot = !isConnected(state)
+        ? ""
+        : (ocrInfo.status === "ready" ? "ok" : (ocrInfo.status === "failed" ? "err" : ""));
       var ocrLabel = !isConnected(state)
         ? "RapidOCR 未读取"
-        : (ocrCap && ocrCap.available === false ? "RapidOCR 异常" : "RapidOCR 常驻就绪");
+        : (ocrInfo.status === "ready"
+            ? "RapidOCR 常驻就绪"
+            : (ocrInfo.status === "failed" ? "RapidOCR 异常" : "RapidOCR 检测中"));
 
       var nmtDot = !isConnected(state)
         ? ""

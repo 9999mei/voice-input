@@ -427,6 +427,67 @@
     });
   }
 
+  var HOME_PROXY_HOOK_NAMES = [
+    "onInstallAll", "onDownloadNmt", "onRetryComponent",
+    "onToggleAutostart", "onTogglePolish", "onChangeAudioInput",
+    "onRefreshAudioInputs", "onSaveKeywords", "onChangeLangPair",
+    "onToggleAutoTranslate", "onSaveHotkeys",
+    "onSelectLogSource", "onRefreshLogs", "onChangeLogMaxLines",
+    "onClearCurrentLog", "onCopyCurrentLog", "onCopyDiagnosticSummary",
+    "onCopyAboutInfo", "onRefreshAbout",
+    "onTranslateInput", "onTranslateText", "onSwapDirection",
+    "onClearTranslate", "onClearOcr", "onSubmitImage", "onCopy",
+    "onRefreshHistory", "onLoadMoreHistory", "onRefreshLan",
+    "onRefreshStatus", "onToggleTheme", "onSelectPanel"
+  ];
+
+  function createHomeProxyHooks(winObj, docObj) {
+    var target = null;
+    var viewRef = null;
+    var pendingTheme = null;
+    var pendingPanel = null;
+    var hooks = {};
+
+    HOME_PROXY_HOOK_NAMES.forEach(function (name) {
+      hooks[name] = function () {
+        if (target && typeof target[name] === "function") {
+          return target[name].apply(null, arguments);
+        }
+        var payload = arguments[0];
+        if (name === "onToggleTheme") {
+          var pref = normalizeThemePref(payload && payload.theme);
+          var eff = resolveBridgeEffectiveTheme(pref, payload && payload.effective, winObj, docObj);
+          applyThemeDatasetImmediate(docObj, pref, eff);
+          if (viewRef && typeof viewRef.setState === "function") {
+            viewRef.setState({ themePref: pref, theme: eff });
+          }
+          pendingTheme = { theme: pref, effective: eff };
+          return Promise.resolve(null);
+        }
+        if (name === "onSelectPanel" && payload && payload.panel) {
+          pendingPanel = String(payload.panel);
+        }
+        return undefined;
+      };
+    });
+
+    return {
+      hooks: hooks,
+      setView: function (v) { viewRef = v; },
+      attach: function (realHooks) { target = realHooks || null; },
+      takePendingTheme: function () {
+        var val = pendingTheme;
+        pendingTheme = null;
+        return val;
+      },
+      takePendingPanel: function () {
+        var val = pendingPanel;
+        pendingPanel = null;
+        return val;
+      }
+    };
+  }
+
   function startPage(page, deps) {
     deps = deps || window.__V3_BUSINESS_DEPS__ || {};
     var doc = deps.document || (typeof document !== "undefined" ? document : null);
@@ -471,6 +532,20 @@
     var context = deps.context || root.createContext(contextOpts);
     var fetchImpl = deps.fetch || (typeof fetch === "function" ? fetch.bind(window) : null);
     var initialPanel = page === "home" ? detectInitialHomePanel(loc) : null;
+
+    /* R1：home 页不等 /openapi.json，立即挂载视图壳并缓存加载期用户交互（如切主题），零白闪且仅挂载一次。 */
+    var homeProxy = null;
+    var shellView = null;
+    if (page === "home") {
+      homeProxy = createHomeProxyHooks(win, doc);
+      var shellState = Object.assign({ connection: "loading" }, readInitialThemeState(doc));
+      if (initialPanel) shellState.activePanel = initialPanel;
+      shellView = mountView("home", homeProxy.hooks, shellState, doc);
+      homeProxy.setView(shellView);
+      if (bridge) bridge.bind(null, shellView);
+      if (win) win.__v3Ready = true;
+    }
+
     return loadOpenApi(deps, context, fetchImpl).then(function (docApi) {
       if (disposed) {
         return cssPromise.then(function () {});
@@ -478,9 +553,8 @@
       var catalog = root.createCatalog(docApi);
       var client = createClient(deps, context, catalog);
       var controller;
-      var extraState = Object.assign({ connection: "loading" }, page === "home" ? readInitialThemeState(doc) : {});
+      var view = shellView;
       if (page === "home") {
-        if (initialPanel) extraState.activePanel = initialPanel;
         controller = root.createHomeController({
           client: client,
           context: context,
@@ -496,6 +570,7 @@
           window: win,
           matchMedia: deps.matchMedia
         });
+        homeProxy.attach(controller.hooks);
       } else if (page === "voice") {
         controller = root.createVoiceController({
           client: client,
@@ -506,10 +581,10 @@
           document: deps.document,
           window: deps.window
         });
+        view = mountView(page, controller.hooks, { connection: "loading" }, doc);
       } else {
         throw new Error("未知页面：" + page);
       }
-      var view = mountView(page, controller.hooks, extraState, doc);
       controller.bind(view);
       activeController = controller;
       if (page === "home" && bridge) {
@@ -524,8 +599,19 @@
         controller: controller,
         view: view
       };
+      var bufferedTheme = homeProxy ? homeProxy.takePendingTheme() : null;
+      var bufferedPanel = homeProxy ? homeProxy.takePendingPanel() : null;
       var startDone = Promise.resolve().then(function () {
-        return controller.start();
+        if (bufferedPanel && controller.hooks && typeof controller.hooks.onSelectPanel === "function") {
+          controller.hooks.onSelectPanel({ panel: bufferedPanel });
+        }
+        var pStart = Promise.resolve(controller.start());
+        if (bufferedTheme && controller.hooks && typeof controller.hooks.onToggleTheme === "function") {
+          /* 先发起 start() 记下 startThemeReqId，再立即提交加载期用户所选主题，防止旧 config 翻回并确保落盘。 */
+          var pTheme = Promise.resolve(controller.hooks.onToggleTheme(bufferedTheme));
+          return Promise.all([pStart, pTheme]).then(function (res) { return res[0]; });
+        }
+        return pStart;
       });
       return startDone.then(function (startVal) {
         return cssPromise.then(function (cssResult) {
@@ -549,11 +635,17 @@
         connectionError: message,
         message: message,
         statusNotice: message
-      }, page === "home" ? readInitialThemeState(doc) : {});
-      if (initialPanel) failState.activePanel = initialPanel;
-      var view = mountView(page, hooks, failState, doc);
-      if (page === "home" && bridge) {
-        bridge.bind(null, view);
+      }, page === "home" ? {} : {});
+      var view = shellView;
+      if (view && typeof view.setState === "function") {
+        view.setState(failState);
+      } else {
+        if (initialPanel) failState.activePanel = initialPanel;
+        if (page === "home") Object.assign(failState, readInitialThemeState(doc));
+        view = mountView(page, hooks, failState, doc);
+        if (page === "home" && bridge) {
+          bridge.bind(null, view);
+        }
       }
       if (win) win.__v3Ready = true;
       window.__v3Business = { page: page, error: message, view: view };

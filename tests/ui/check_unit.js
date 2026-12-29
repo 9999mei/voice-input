@@ -32,7 +32,7 @@ for (const file of jsFiles) {
 const context = { window: {}, console: console };
 context.window.V3 = {};
 vm.createContext(context);
-for (const name of ["dom.js", "labels.js", "icons.js", "defaults.js", "hotkey-capture.js", "ocr-panel.js", "logs-panel.js", "about-panel.js"]) {
+for (const name of ["dom.js", "labels.js", "icons.js", "defaults.js", "hotkey-capture.js", "setup-models.js", "setup-panel.js", "ocr-panel.js", "logs-panel.js", "about-panel.js"]) {
   vm.runInContext(fs.readFileSync(path.join(v3js, name), "utf8"), context, { filename: name });
 }
 const V3 = context.window.V3 || context.V3;
@@ -208,6 +208,41 @@ if (
 ) {
   fail("仍残留已废弃的 OCR 预处理枚举或 V3.ocrPresets 模块");
 } else pass("已彻底清理废弃 OCR 预处理枚举与 V3.ocrPresets 模块");
+
+/* R2 回归：RapidOCR 能力缺省或 available=false 时绝不报「已就绪」/「全部就绪」 */
+const baseReadyModels = {
+  connection: "connected",
+  nmt: { status: "ready", modelsPresent: true },
+  asr: { status: "ready", sidecarRunning: true },
+  ollama: { installed: true, running: true, modelStatus: "ready" }
+};
+const ocrMissingCap = Object.assign({}, baseReadyModels, { capabilities: null });
+const ocrAbsentItem = Object.assign({}, baseReadyModels, { capabilities: [{ id: "clipboard", available: true }] });
+const ocrFailedCap = Object.assign({}, baseReadyModels, { capabilities: [{ id: "ocr_engine", available: false, detail: "缺少 ONNX 模型" }] });
+const ocrReadyCap = Object.assign({}, baseReadyModels, { capabilities: [{ id: "ocr_engine", available: true, detail: "RapidOCR 就绪" }] });
+if (
+  V3.setupPanel.ocrEngineStatus(ocrMissingCap).status === "unknown"
+  && V3.setupPanel.headerNotice(ocrMissingCap).text.indexOf("全部就绪") === -1
+  && V3.setupPanel.statusDotClass(ocrMissingCap) !== "ok"
+  && V3.setupPanel.ocrEngineStatus(ocrAbsentItem).status === "unknown"
+  && V3.setupPanel.headerNotice(ocrAbsentItem).text.indexOf("全部就绪") === -1
+  && V3.setupPanel.statusDotClass(ocrAbsentItem) !== "ok"
+  && V3.setupPanel.ocrEngineStatus(ocrFailedCap).status === "failed"
+  && V3.setupPanel.headerNotice(ocrFailedCap).tone === "warn"
+  && V3.setupPanel.headerNotice(ocrFailedCap).text.indexOf("全部就绪") === -1
+  && V3.setupPanel.statusDotClass(ocrFailedCap) === "err"
+  && V3.setupPanel.ocrEngineStatus(ocrReadyCap).status === "ready"
+  && V3.setupPanel.headerNotice(ocrReadyCap).text.indexOf("全部就绪") !== -1
+  && V3.setupPanel.statusDotClass(ocrReadyCap) === "ok"
+) {
+  pass("R2 回归：RapidOCR 能力缺省或 available=false 时绝不报全部就绪/绿点，仅 available=true 才就绪");
+} else {
+  fail("R2 回归失败：" + JSON.stringify({
+    missing: { st: V3.setupPanel.ocrEngineStatus(ocrMissingCap), hdr: V3.setupPanel.headerNotice(ocrMissingCap), dot: V3.setupPanel.statusDotClass(ocrMissingCap) },
+    failed: { st: V3.setupPanel.ocrEngineStatus(ocrFailedCap), hdr: V3.setupPanel.headerNotice(ocrFailedCap), dot: V3.setupPanel.statusDotClass(ocrFailedCap) },
+    ready: { st: V3.setupPanel.ocrEngineStatus(ocrReadyCap), hdr: V3.setupPanel.headerNotice(ocrReadyCap), dot: V3.setupPanel.statusDotClass(ocrReadyCap) }
+  }));
+}
 
 if (!V3.dom || typeof V3.dom.extractImageFile !== "function") {
   fail("dom.js 未导出单源 extractImageFile");

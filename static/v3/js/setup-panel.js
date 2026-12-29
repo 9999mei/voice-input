@@ -43,6 +43,23 @@
     return !!(nmt && nmt.status === "ready" && nmt.modelsPresent !== false);
   }
 
+  /* RapidOCR 引擎就绪态严格以 capabilities 中的 ocr_engine 实测事实为准，缺省绝不报就绪。 */
+  function ocrEngineStatus(state) {
+    state = state || {};
+    if (state.connection !== "connected") return { status: "unknown", cap: null };
+    var list = state.capabilities;
+    if (!Array.isArray(list)) return { status: "unknown", cap: null };
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i];
+      if (item && item.id === "ocr_engine") {
+        if (item.available === true) return { status: "ready", cap: item };
+        if (item.available === false) return { status: "failed", cap: item };
+        return { status: "unknown", cap: item };
+      }
+    }
+    return { status: "unknown", cap: null };
+  }
+
   function isConnected(state) {
     return state.connection === "connected";
   }
@@ -69,7 +86,9 @@
     var asr = state.asr || {};
     var ollama = state.ollama || {};
     var nmt = state.nmt || {};
+    var ocrInfo = ocrEngineStatus(state);
     if (
+      ocrInfo.status === "failed" ||
       asr.status === "failed" ||
       ollama.modelStatus === "failed" ||
       nmt.status === "failed" ||
@@ -85,7 +104,7 @@
     ) {
       return { tone: "warn", text: "有事项需要处理，完成前部分功能不可用" };
     }
-    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) {
+    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt) && ocrInfo.status === "ready") {
       var voice = state.hotkey_voice;
       var shot = state.hotkey_screenshot;
       var ocr = state.hotkey_ocr;
@@ -111,8 +130,10 @@
     var asr = state.asr || {};
     var ollama = state.ollama || {};
     var nmt = state.nmt || {};
-    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) return "ok";
+    var ocrInfo = ocrEngineStatus(state);
+    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt) && ocrInfo.status === "ready") return "ok";
     if (
+      ocrInfo.status === "failed" ||
       asr.status === "failed" ||
       ollama.modelStatus === "failed" ||
       nmt.status === "failed" ||
@@ -885,6 +906,7 @@
   V3.setupPanel = {
     create: createSetupPanel,
     headerNotice: headerNotice,
-    statusDotClass: statusDotClass
+    statusDotClass: statusDotClass,
+    ocrEngineStatus: ocrEngineStatus
   };
 })(window.V3 = window.V3 || {});

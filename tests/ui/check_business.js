@@ -4073,6 +4073,213 @@ async function runUnit() {
   } else {
     fail("清爽图译 submitImage / clearOcr 行为异常：" + JSON.stringify({ res: cleanOcrRes, afterClear: cleanOcrView.getState().ocr }));
   }
+
+  /* 3g. R1 回归：/openapi.json 未返回前立即先挂视图壳（mount=1）；openapi/config 在途切浅色绝不丢写且不被旧 dark 配置翻回 */
+  const r1Doc = {
+    documentElement: { dataset: { theme: "dark", themePref: "system" } },
+    getElementById: function (id) { return id === "app" ? { id: "app" } : null; },
+    querySelectorAll: function () { return []; }
+  };
+  const r1Win = { document: r1Doc, addEventListener: function () {} };
+  const r1Ctx = loadBusiness({ document: r1Doc });
+  let r1MountCount = 0;
+  let r1View = null;
+  let r1MountedHooks = null;
+  r1Ctx.window.V3.home = {
+    mount: function (_el, init, hooks) {
+      r1MountCount += 1;
+      r1MountedHooks = hooks;
+      r1View = fakeView(Object.assign({}, r1Ctx.window.V3.defaults.homeState(), init || {}));
+      return r1View;
+    }
+  };
+  let resolveOpenApi = null;
+  let resolveSlowInitialConfig = null;
+  const r1ConfigPosts = [];
+  const r1Fetch = function (url, init) {
+    const u = String(url);
+    const method = (init && init.method) || "GET";
+    if (u.indexOf("/openapi.json") >= 0) {
+      return new Promise(function (resolve) { resolveOpenApi = resolve; });
+    }
+    if (u.indexOf("/api/v1/config") >= 0 && method === "GET") {
+      return new Promise(function (resolve) { resolveSlowInitialConfig = resolve; });
+    }
+    if (u.indexOf("/api/v1/config") >= 0 && method === "POST") {
+      const parsed = JSON.parse(String((init && init.body) || "{}"));
+      r1ConfigPosts.push(parsed);
+      return Promise.resolve(jsonRes(200, Object.assign({ ui_theme: "dark" }, parsed)));
+    }
+    if (u.indexOf("/api/setup/check") >= 0) return Promise.resolve(jsonRes(200, setupCheckBody()));
+    if (u.indexOf("/api/v1/history") >= 0) return Promise.resolve(jsonRes(200, { records: [], total: 0, skipped_malformed: 0 }));
+    if (u.indexOf("/api/v1/lan-access") >= 0) return Promise.resolve(jsonRes(200, { port: 17945, token: "", token_masked: "", entries: [], message: "" }));
+    if (u.indexOf("/api/v1/audio-inputs") >= 0) return Promise.resolve(jsonRes(200, { default_device: null, devices: [] }));
+    return Promise.resolve(jsonRes(404, { ok: false, error: "not_found", message: "missing" }));
+  };
+  const r1StartPromise = r1Ctx.window.V3Business.startPage("home", {
+    fetch: r1Fetch,
+    location: bootLoc,
+    document: r1Doc,
+    window: r1Win
+  });
+  const mountedBeforeOpenApi = r1MountCount;
+  const initialShellTheme = r1View ? r1View.getState().theme : null;
+  /* 在 /openapi.json 尚未返回前用户主动切到浅色 */
+  r1MountedHooks.onToggleTheme({ theme: "light", effective: "light" });
+  const domThemeDuringOpenApi = r1Doc.documentElement.dataset.theme;
+  resolveOpenApi(jsonRes(200, snapshot));
+  await waitFor(function () { return resolveSlowInitialConfig != null && r1ConfigPosts.length >= 1; }, 1000);
+  /* 旧 GET /api/v1/config 随后才返回旧值 dark：绝不得把用户已选浅色翻回深色 */
+  resolveSlowInitialConfig(jsonRes(200, { ui_theme: "dark", translate_lang_pair: "zh-en", translate_auto_enabled: true }));
+  await r1StartPromise;
+  if (
+    mountedBeforeOpenApi === 1
+    && r1MountCount === 1
+    && initialShellTheme === "dark"
+    && domThemeDuringOpenApi === "light"
+    && r1ConfigPosts.length === 1
+    && r1ConfigPosts[0].ui_theme === "light"
+    && r1View.getState().theme === "light"
+    && r1View.getState().themePref === "light"
+  ) {
+    pass("R1a 回归：/openapi.json 未返回前已立即挂载视图壳（mount=1），加载期切浅色成功落盘且不被滞后旧配置翻黑");
+  } else {
+    fail("R1a 回归失败：" + JSON.stringify({
+      mountedBeforeOpenApi, r1MountCount, initialShellTheme, domThemeDuringOpenApi,
+      posts: r1ConfigPosts, state: r1View && { theme: r1View.getState().theme, pref: r1View.getState().themePref }
+    }));
+  }
+  if (r1Ctx.window.__v3Business && r1Ctx.window.__v3Business.controller) {
+    r1Ctx.window.__v3Business.controller.destroy();
+  }
+
+  /* R1b 回归：GET /api/v1/config 在途期间（connection=loading）用户点击浅色，立即 POST 落盘且不被慢 GET 返回的 dark 翻回 */
+  const r1bWorld = createWorld();
+  let resolveR1bGetConfig = null;
+  const r1bPosts = [];
+  r1bWorld.routes = [
+    { method: "GET", path: "/api/v1/config", handler: function () { return new Promise(function (resolve) { resolveR1bGetConfig = resolve; }); } },
+    {
+      method: "POST",
+      path: "/api/v1/config",
+      handler: function (rec) {
+        const body = JSON.parse(String(rec.body || "{}"));
+        r1bPosts.push(body);
+        return jsonRes(200, Object.assign({ ui_theme: "dark" }, body));
+      }
+    },
+    { method: "GET", path: "/api/setup/check", handler: function () { return jsonRes(200, setupCheckBody()); } },
+    { method: "GET", path: "/api/v1/history", handler: function () { return jsonRes(200, { records: [], total: 0, skipped_malformed: 0 }); } },
+    { method: "GET", path: "/api/v1/lan-access", handler: function () { return jsonRes(200, { port: 17945, token: "", token_masked: "", entries: [], message: "" }); } },
+    { method: "GET", path: "/api/v1/audio-inputs", handler: function () { return jsonRes(200, { default_device: null, devices: [] }); } }
+  ];
+  const r1bHttp = B.createHttp({ catalog: catalog, context: localCtx, fetch: r1bWorld.fetch, origin: localCtx.origin });
+  const r1bCtl = B.createHomeController({ client: r1bHttp, context: localCtx, catalog: catalog });
+  const r1bView = fakeView(Object.assign({}, catalogCtx.window.V3.defaults.homeState(), { theme: "dark", themePref: "system" }));
+  r1bCtl.bind(r1bView);
+  const r1bLoadP = r1bCtl.start();
+  await waitFor(function () { return resolveR1bGetConfig != null; }, 500);
+  /* 在 GET /api/v1/config 尚未返回（connection === "loading"）时点浅色 */
+  await r1bCtl.hooks.onToggleTheme({ theme: "light", effective: "light" });
+  resolveR1bGetConfig(jsonRes(200, { ui_theme: "dark", translate_lang_pair: "zh-en", translate_auto_enabled: true }));
+  await r1bLoadP;
+  await r1bCtl._debug.whenBackgroundIdle();
+  r1bCtl.destroy();
+  if (
+    r1bPosts.length === 1
+    && r1bPosts[0].ui_theme === "light"
+    && r1bView.getState().theme === "light"
+    && r1bView.getState().themePref === "light"
+    && r1bView.getState().translate_lang_pair === "zh-en"
+  ) {
+    pass("R1b 回归：GET /api/v1/config 在途期间点击浅色立即 POST 落盘且旧 config 返回 dark 绝不翻回");
+  } else {
+    fail("R1b 回归失败：" + JSON.stringify({ posts: r1bPosts, state: { theme: r1bView.getState().theme, pref: r1bView.getState().themePref, pair: r1bView.getState().translate_lang_pair } }));
+  }
+
+  /* 3h. R2 回归：mapReadiness 正确透传 ocr_engine 缺失或 available=false，不被掩盖 */
+  const r2Missing = B.mapReadiness(setupCheckBody({ capabilities: [{ id: "clipboard", label: "剪贴板", available: true }] }));
+  const r2Failed = B.mapReadiness(setupCheckBody({ capabilities: [{ id: "ocr_engine", label: "本地 OCR 引擎 (RapidOCR)", available: false, detail: "onnxruntime 未安装" }] }));
+  const r2MissingOcr = (r2Missing.capabilities || []).find(function (c) { return c.id === "ocr_engine"; });
+  const r2FailedOcr = (r2Failed.capabilities || []).find(function (c) { return c.id === "ocr_engine"; });
+  if (!r2MissingOcr && r2FailedOcr && r2FailedOcr.available === false && /onnxruntime/.test(r2FailedOcr.detail)) {
+    pass("R2 回归：mapReadiness 如实透传 ocr_engine 缺失与 available=false 诊断详情");
+  } else {
+    fail("R2 回归 mapReadiness 异常：" + JSON.stringify({ r2MissingOcr, r2FailedOcr }));
+  }
+
+  /* 3i. R3 回归：独立 NMT 下载期间遇临时 setup/check 500/网络抛错不永久停轮询，下一次成功返回 ready 后自动恢复并停表 */
+  const r3World = createWorld();
+  let r3CheckSeq = 0;
+  r3World.routes = [
+    { method: "GET", path: "/api/v1/config", handler: function () { return jsonRes(200, { ui_theme: "system" }); } },
+    { method: "GET", path: "/api/v1/history", handler: function () { return jsonRes(200, { records: [], total: 0, skipped_malformed: 0 }); } },
+    { method: "GET", path: "/api/v1/lan-access", handler: function () { return jsonRes(200, { port: 17945, token: "", token_masked: "", entries: [], message: "" }); } },
+    { method: "GET", path: "/api/v1/audio-inputs", handler: function () { return jsonRes(200, { default_device: null, devices: [] }); } },
+    {
+      method: "POST",
+      path: "/api/setup/nmt/download",
+      handler: function () {
+        return jsonRes(202, {
+          task_id: "nmt-r3",
+          kind: "nmt_download",
+          state: "running",
+          progress: { completed_bytes: 20, total_bytes: 100, percent: 20, stage: "download" },
+          message: "下载 NMT 中",
+          started_at: "2026-12-29T00:00:00+00:00"
+        });
+      }
+    },
+    {
+      method: "GET",
+      path: "/api/setup/check",
+      handler: function () {
+        r3CheckSeq += 1;
+        if (r3CheckSeq === 1) {
+          return jsonRes(200, setupCheckBody({ nmt: { status: "missing", models_present: false, missing_pairs: ["en_zh", "zh_en"], size_label: null, progress: null, message: "未下载" } }));
+        }
+        if (r3CheckSeq === 2) {
+          return jsonRes(500, { ok: false, error: "internal", message: "临时探测 500 抖动" });
+        }
+        if (r3CheckSeq === 3) {
+          return Promise.reject(new Error("ECONNRESET 临时断连"));
+        }
+        return jsonRes(200, setupCheckBody({ nmt: { status: "ready", models_present: true, missing_pairs: [], size_label: "162 MB", progress: null, message: "" } }));
+      }
+    }
+  ];
+  const r3Http = B.createHttp({ catalog: catalog, context: localCtx, fetch: r3World.fetch, origin: localCtx.origin });
+  const r3Ctl = B.createHomeController({ client: r3Http, context: localCtx, catalog: catalog, pollInterval: 10 });
+  const r3View = fakeView(catalogCtx.window.V3.defaults.homeState());
+  r3Ctl.bind(r3View);
+  await r3Ctl.start();
+  await r3Ctl._debug.whenBackgroundIdle();
+  await r3Ctl.hooks.onDownloadNmt();
+  /* 等待经历第 2 次 500 失败与第 3 次网络抛错后，第 4 次成功回到 ready 并停表 */
+  const r3SawTransientAndKeptPolling = await waitFor(function () {
+    return r3CheckSeq >= 2 && r3View.getState().nmt.status === "downloading" && r3Ctl._debug.polling() === true;
+  }, 1000);
+  const r3Recovered = await waitFor(function () {
+    return r3CheckSeq >= 4 && r3View.getState().nmt.status === "ready" && r3Ctl._debug.polling() === false;
+  }, 2000);
+  r3Ctl.destroy();
+  if (
+    r3SawTransientAndKeptPolling
+    && r3Recovered
+    && r3View.getState().nmt.modelsPresent === true
+    && r3View.getState().statusNotice === null
+  ) {
+    pass("R3 回归：独立 NMT 下载遇临时 setup/check 500 与网络抛错持续重排轮询，恢复 ready 后自动更新并停表");
+  } else {
+    fail("R3 回归失败：" + JSON.stringify({
+      seq: r3CheckSeq,
+      kept: r3SawTransientAndKeptPolling,
+      recovered: r3Recovered,
+      nmt: r3View.getState().nmt,
+      notice: r3View.getState().statusNotice,
+      polling: r3Ctl._debug.polling()
+    }));
+  }
 }
 
 function runAsgi() {

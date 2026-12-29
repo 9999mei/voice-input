@@ -1203,11 +1203,39 @@
     keyHome.setState({
       nmt: { status: "ready", modelsPresent: true, sizeLabel: "162 MB", message: "" },
       asr: { status: "ready", sidecarRunning: true, sizeLabel: "3.5 GB", message: "" },
-      ollama: { modelStatus: "ready", running: true, version: "0.12.6" }
+      ollama: { modelStatus: "ready", running: true, version: "0.12.6" },
+      capabilities: null
     });
     const asrTextOn = keySetupPane.querySelector('[data-model="asr"]').innerText;
+    const rapidTextUnknown = keySetupPane.querySelector('[data-model="rapidocr"]').innerText;
     assert(asrTextOn.indexOf("已就绪") !== -1, "status ready 且 sidecarRunning===true 才显示已就绪");
-    assert(keyRoot.innerText.indexOf("全部就绪") !== -1, "NMT/ASR/Ollama 均就绪时 header 全部就绪");
+    assert(
+      rapidTextUnknown.indexOf("已就绪") === -1
+        && keyRoot.innerText.indexOf("全部就绪") === -1
+        && !keyRoot.querySelector('.rail-conn .dot.ok'),
+      "R2 回归：其他三项就绪但 ocr_engine 能力未探测时，RapidOCR 与总状态绝不报已就绪/全部就绪"
+    );
+
+    keyHome.setState({
+      capabilities: [{ id: "ocr_engine", name: "本地 OCR 引擎 (RapidOCR)", available: false, detail: "缺少内置 ONNX 模型" }]
+    });
+    assert(
+      keySetupPane.querySelector('[data-model="rapidocr"]').innerText.indexOf("异常") !== -1
+        && keyRoot.innerText.indexOf("全部就绪") === -1
+        && keyRoot.innerText.indexOf("有事项需要处理") !== -1
+        && !!keyRoot.querySelector('.rail-conn .dot.err')
+        && !!keyRoot.querySelector('.setup-tabs button[data-tab="models"] .dot.err'),
+      "R2 回归：ocr_engine available=false 时 RapidOCR 标异常且总状态与红点绝不显示全部就绪/绿点"
+    );
+
+    keyHome.setState({
+      capabilities: [{ id: "ocr_engine", name: "本地 OCR 引擎 (RapidOCR)", available: true, detail: "RapidOCR 常驻就绪" }]
+    });
+    assert(
+      keyRoot.innerText.indexOf("全部就绪") !== -1
+        && !!keyRoot.querySelector('.rail-conn .dot.ok'),
+      "NMT/ASR/Ollama/RapidOCR 四项均实测就绪时 header 全部就绪且侧栏绿点"
+    );
 
     keyHome.setState({ asr: { status: "unknown", sidecarRunning: null, message: "" } });
     assert(keySetupPane.querySelector('[data-model="asr"]').innerText.indexOf("已就绪") === -1, "底层未知不是 ready");
@@ -2166,17 +2194,36 @@
     );
     clickThemePref(homeRoot, "light");
 
-    /* 9.8 设置页 RapidOCR capability 异常时诚实展示异常（不假报就绪） */
+    /* 9.8 设置页 RapidOCR capability 缺省与异常均诚实呈报（不假报就绪/全部就绪） */
     ocrHome.setState({
       activePanel: "setup",
       setupTab: "models",
       connection: "connected",
+      nmt: { status: "ready", modelsPresent: true },
+      asr: { status: "ready", sidecarRunning: true },
+      ollama: { installed: true, running: true, modelStatus: "ready" },
+      capabilities: []
+    });
+    const rapidRowMissing = homeRoot.querySelector('[data-panel-view="setup"] [data-model="rapidocr"]');
+    assert(
+      !!rapidRowMissing
+        && rapidRowMissing.innerText.indexOf("已就绪") === -1
+        && homeRoot.innerText.indexOf("全部就绪") === -1
+        && !homeRoot.querySelector('.rail-conn .dot.ok'),
+      "9.8a 缺 ocr_engine 能力项时 RapidOCR 不报已就绪且总状态不报全部就绪"
+    );
+
+    ocrHome.setState({
       capabilities: [{ id: "ocr_engine", name: "本地 OCR 引擎 (RapidOCR)", available: false, detail: "缺少内置 ONNX 模型" }]
     });
     const rapidRowErr = homeRoot.querySelector('[data-panel-view="setup"] [data-model="rapidocr"]');
     assert(
-      !!rapidRowErr && rapidRowErr.innerText.indexOf("异常") !== -1 && rapidRowErr.innerText.indexOf("缺少内置 ONNX 模型") !== -1,
-      "RapidOCR capability 报错时设置页诚实显示异常与后端原因"
+      !!rapidRowErr
+        && rapidRowErr.innerText.indexOf("异常") !== -1
+        && rapidRowErr.innerText.indexOf("缺少内置 ONNX 模型") !== -1
+        && homeRoot.innerText.indexOf("全部就绪") === -1
+        && !!homeRoot.querySelector('.rail-conn .dot.err'),
+      "9.8b RapidOCR capability 报错时设置页与侧栏均诚实显示异常且绝不报全部就绪"
     );
 
     ocrHome.destroy();

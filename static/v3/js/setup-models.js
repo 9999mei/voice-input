@@ -120,12 +120,22 @@
     else setBadge(el, "", "未读取");
   }
 
-  function findOcrCapability(capabilities) {
-    if (!Array.isArray(capabilities)) return null;
-    for (var i = 0; i < capabilities.length; i += 1) {
-      if (capabilities[i] && capabilities[i].id === "ocr_engine") return capabilities[i];
+  function resolveOcrStatus(state) {
+    if (V3.setupPanel && typeof V3.setupPanel.ocrEngineStatus === "function") {
+      return V3.setupPanel.ocrEngineStatus(state);
     }
-    return null;
+    if (!state || state.connection !== "connected" || !Array.isArray(state.capabilities)) {
+      return { status: "unknown", cap: null };
+    }
+    for (var i = 0; i < state.capabilities.length; i += 1) {
+      var item = state.capabilities[i];
+      if (item && item.id === "ocr_engine") {
+        if (item.available === true) return { status: "ready", cap: item };
+        if (item.available === false) return { status: "failed", cap: item };
+        return { status: "unknown", cap: item };
+      }
+    }
+    return { status: "unknown", cap: null };
   }
 
   function updateRapidOcr(slot, badgeEl, state, connected) {
@@ -134,16 +144,23 @@
       setBadge(badgeEl, "", "未读取");
       return;
     }
-    var cap = findOcrCapability(state.capabilities);
-    if (cap && cap.available === false) {
-      slot.showText(cap.detail || cap.message || "RapidOCR 不可用", true);
+    var info = resolveOcrStatus(state);
+    var cap = info.cap;
+    if (info.status === "failed") {
+      slot.showText((cap && (cap.detail || cap.message)) || "RapidOCR 不可用", true);
       setBadge(badgeEl, "danger", "异常");
       return;
     }
-    var detail = (cap && (cap.detail || cap.message))
-      || "ONNX Runtime 内置常驻内存 · 支持简/繁/英混排，无需预处理预设";
-    slot.showText(detail, false);
-    setBadge(badgeEl, "ok", "已就绪");
+    if (info.status === "ready") {
+      var detail = (cap && (cap.detail || cap.message))
+        || "ONNX Runtime 内置常驻内存 · 支持简/繁/英混排，无需预处理预设";
+      slot.showText(detail, false);
+      setBadge(badgeEl, "ok", "已就绪");
+      return;
+    }
+    /* 未探测或缺失 ocr_engine 能力项时绝不冒充已就绪 */
+    slot.showText("尚未探测 RapidOCR 引擎状态", false);
+    setBadge(badgeEl, "", "检测中");
   }
 
   function updateNmt(slot, badgeEl, downloadBtn, nmt, connected, installAll) {

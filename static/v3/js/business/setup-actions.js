@@ -57,30 +57,45 @@
     var client = opts.client;
     var context = opts.context;
     var setState = typeof opts.setState === "function" ? opts.setState : function () {};
+    var getState = typeof opts.getState === "function" ? opts.getState : function () { return null; };
     var isDestroyed = typeof opts.isDestroyed === "function" ? opts.isDestroyed : function () { return false; };
     var pollInterval = opts.pollInterval != null ? opts.pollInterval : DEFAULT_POLL_MS;
     var pollTimer = null;
     var pollGeneration = 0;
+    var activeTaskBusy = false;
+    var consecutiveCheckErrors = 0;
     var inFlightThemeWrites = 0;
 
     function stopPoll() {
       unschedule(pollTimer, opts);
       pollTimer = null;
       pollGeneration += 1;
+      activeTaskBusy = false;
+      consecutiveCheckErrors = 0;
     }
 
     function isPolling() {
       return pollTimer != null;
     }
 
+    function nextPollDelay() {
+      if (consecutiveCheckErrors >= 2) {
+        return Math.min(pollInterval * 2, 5000);
+      }
+      return pollInterval;
+    }
+
     function refreshCheck() {
       if (isDestroyed() || !context || !context.canCallLocal()) return Promise.resolve(null);
       return client.call(OP.check).then(function (check) {
         if (isDestroyed()) return null;
+        consecutiveCheckErrors = 0;
         var mapped = root.mapReadiness(check);
+        activeTaskBusy = isBusy(mapped);
         setState(Object.assign({ connection: "connected" }, root.readinessPatch(mapped)));
         return mapped;
       }, function (err) {
+        consecutiveCheckErrors += 1;
         if (!isDestroyed()) setState({ statusNotice: formatErr(err) });
         return null;
       });
@@ -93,20 +108,30 @@
         pollTimer = null;
         if (isDestroyed() || gen !== pollGeneration) return;
         refreshCheck().then(function (mapped) {
-          if (gen === pollGeneration && isBusy(mapped)) schedulePoll();
+          if (isDestroyed() || gen !== pollGeneration) return;
+          if (mapped != null) {
+            if (isBusy(mapped)) schedulePoll();
+          } else if (activeTaskBusy || isBusy(getState())) {
+            /* 活跃下载/装齐期间遇临时 setup/check 失败不永久停表，继续排程直到终态或 destroy。 */
+            schedulePoll();
+          }
         });
-      }, pollInterval, opts);
+      }, nextPollDelay(), opts);
     }
 
     function maybeResumePoll(mapped) {
-      if (isBusy(mapped)) schedulePoll();
+      activeTaskBusy = isBusy(mapped);
+      if (activeTaskBusy) schedulePoll();
     }
 
     function installAll() {
       if (isDestroyed()) return Promise.resolve(null);
       return client.call(OP.installAll).then(function (status) {
         if (isDestroyed()) return status;
-        setState({ installAll: root.mapInstallAll(status), connection: "connected" });
+        var mappedInstall = root.mapInstallAll(status);
+        activeTaskBusy = !!(mappedInstall && mappedInstall.state === "running");
+        consecutiveCheckErrors = 0;
+        setState({ installAll: mappedInstall, connection: "connected" });
         schedulePoll();
         return status;
       }, function (err) {
@@ -131,8 +156,14 @@
             message: (task && task.message) || ""
           }
         });
-        if (nextStatus === "downloading") schedulePoll();
-        else refreshCheck();
+        if (nextStatus === "downloading") {
+          activeTaskBusy = true;
+          consecutiveCheckErrors = 0;
+          schedulePoll();
+        } else {
+          activeTaskBusy = false;
+          refreshCheck();
+        }
         return task;
       }, function (err) {
         if (!isDestroyed()) setState({ statusNotice: formatErr(err), connection: "connected" });
@@ -144,6 +175,8 @@
       if (isDestroyed()) return Promise.resolve(null);
       return client.call(OP.componentRetry, { pathParams: { name: name } }).then(function (accepted) {
         if (isDestroyed()) return accepted;
+        activeTaskBusy = true;
+        consecutiveCheckErrors = 0;
         setState({ statusNotice: "已请求重试，等待看护层重新拉起", connection: "connected" });
         schedulePoll();
         return accepted;
