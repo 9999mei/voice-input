@@ -58,6 +58,7 @@ else pass("唯一快照 operationId 集合为 " + snapIds.length + " 个");
 const requiredOps = [
   "setup_check_api_setup_check_get",
   "setup_install_all_api_setup_install_all_post",
+  "setup_nmt_download_api_setup_nmt_download_post",
   "retry_component_api_v1_components__name__retry_post",
   "lan_access_api_v1_lan_access_get",
   "list_audio_inputs_api_v1_audio_inputs_get",
@@ -70,7 +71,6 @@ const requiredOps = [
   "post_config_api_v1_config_post",
   "history_api_v1_history_get",
   "translate_api_v1_translate_post",
-  "ocr_preview_api_v1_ocr_preview_post",
   "ocr_translate_api_v1_ocr_translate_post",
   "from_audio_api_v1_utterances_from_audio_post",
   "resend_api_v1_utterances_resend_post",
@@ -79,16 +79,17 @@ const requiredOps = [
 ];
 const missingOps = requiredOps.filter((id) => snapIds.indexOf(id) < 0);
 if (missingOps.length) fail("快照缺少前端所需 operationId：" + missingOps.join(", "));
-else pass("快照含 home/setup/voice 全部必需 operationId（含 translate 与 ocr-translate）");
+else pass("快照含 home/setup/voice 全部必需 operationId（含 nmt/download、translate 与 ocr-translate）");
 const removedOps = [
   "setup_set_config_api_setup_set_config_post",
   "setup_unsupported_pull_model_api_setup_pull_model_post",
   "setup_unsupported_install_ollama_api_setup_install_ollama_post",
-  "setup_unsupported_start_ollama_api_setup_start_ollama_post"
+  "setup_unsupported_start_ollama_api_setup_start_ollama_post",
+  "ocr_preview_api_v1_ocr_preview_post"
 ];
 const stillPresent = removedOps.filter((id) => snapIds.indexOf(id) >= 0);
 if (stillPresent.length) fail("快照仍含已删除 operationId：" + stillPresent.join(", "));
-else pass("快照已去掉 set_config 与旧 setup 未实现接口");
+else pass("快照已去掉 set_config、旧 setup 未实现接口与 ocr/preview");
 
 const bootstrapJs = fs.readFileSync(path.join(bizDir, "bootstrap.js"), "utf8");
 if (!bootstrapJs.includes('"/openapi.snapshot.json"') || bootstrapJs.includes("js/business/openapi.snapshot.json")) {
@@ -251,7 +252,7 @@ function loadBusiness(extra) {
   });
   const order = [
     "catalog.js", "context.js", "job-id.js", "http.js", "sse.js", "clipboard.js",
-    "audio.js", "platform.js", "map-setup.js", "setup-actions.js", "logs-actions.js", "ocr-actions.js", "home-controller.js",
+    "audio.js", "platform.js", "map-setup.js", "setup-actions.js", "logs-actions.js", "home-controller.js",
     "voice-controller.js", "bootstrap.js"
   ];
   order.forEach(function (name) {
@@ -318,10 +319,10 @@ async function runUnit() {
   if (ocrOp.method !== "POST" || ocrOp.path !== "/api/v1/ocr-translate" || ocrOp.access !== "local") {
     fail("ocr-translate 派生错误 " + JSON.stringify(ocrOp));
   } else pass("ocr-translate POST /api/v1/ocr-translate 由 OpenAPI 派生且仅本机");
-  const ocrPreviewOp = catalog.operation("ocr_preview_api_v1_ocr_preview_post");
-  if (ocrPreviewOp.method !== "POST" || ocrPreviewOp.path !== "/api/v1/ocr/preview" || ocrPreviewOp.access !== "local") {
-    fail("ocr-preview 派生错误 " + JSON.stringify(ocrPreviewOp));
-  } else pass("ocr-preview POST /api/v1/ocr/preview 由 OpenAPI 派生且仅本机");
+  const nmtDownloadOp = catalog.operation("setup_nmt_download_api_setup_nmt_download_post");
+  if (nmtDownloadOp.method !== "POST" || nmtDownloadOp.path !== "/api/setup/nmt/download" || nmtDownloadOp.access !== "local") {
+    fail("nmt-download 派生错误 " + JSON.stringify(nmtDownloadOp));
+  } else pass("nmt-download POST /api/setup/nmt/download 由 OpenAPI 派生且仅本机");
   const audioInputsOp = catalog.operation("list_audio_inputs_api_v1_audio_inputs_get");
   if (audioInputsOp.method !== "GET" || audioInputsOp.path !== "/api/v1/audio-inputs" || audioInputsOp.access !== "local") {
     fail("audio-inputs 派生错误 " + JSON.stringify(audioInputsOp));
@@ -391,6 +392,14 @@ async function runUnit() {
     const base = {
       ok: true,
       session_type: "local",
+      nmt: {
+        status: "missing",
+        models_present: false,
+        missing_pairs: ["en_zh", "zh_en"],
+        size_label: null,
+        progress: null,
+        message: "尚未下载截屏极速翻译模型"
+      },
       asr: {
         model_name: "Qwen/Qwen3-ASR-1.7B",
         status: "missing",
@@ -412,6 +421,7 @@ async function runUnit() {
         message: "尚未安装 Ollama"
       },
       capabilities: [
+        { id: "ocr_engine", label: "本地 OCR 引擎 (RapidOCR)", available: true, required: true, detail: "RapidOCR 常驻就绪" },
         { id: "clipboard", label: "剪贴板", available: false, required: true, detail: "当前环境无法写入剪贴板" }
       ],
       components: [
@@ -424,7 +434,7 @@ async function runUnit() {
     return Object.assign(base, overrides || {});
   }
 
-  const STEP_KINDS = ["ollama_install", "wait_ollama", "ollama_pull", "asr_runtime_install", "asr_download"];
+  const STEP_KINDS = ["nmt_download", "ollama_install", "wait_ollama", "ollama_pull", "asr_runtime_install", "asr_download"];
   function installAllBody(state, stepStates, extra) {
     const stepExtra = (extra && extra.steps) || {};
     return {
@@ -530,8 +540,9 @@ async function runUnit() {
   ) {
     pass("加载时映射 install_all（五步固定顺序）与 components；空闲时不重读");
   } else fail("install_all/components 映射错误：" + JSON.stringify({ installAll: st.installAll, components: st.components, polling: setupCtl._debug.polling() }));
-  if (st.capabilities && st.capabilities[0] && st.capabilities[0].available === false && /剪贴板/.test(st.capabilities[0].name) && /无法写入剪贴板/.test(st.capabilities[0].message)) {
-    pass("平台能力按真实 capabilities 呈现不可用原因");
+  const clipCap = (st.capabilities || []).find(function (c) { return c && c.id === "clipboard"; });
+  if (clipCap && clipCap.available === false && /剪贴板/.test(clipCap.name) && /无法写入剪贴板/.test(clipCap.message)) {
+    pass("平台能力按真实 capabilities 呈现不可用原因（含 RapidOCR 与剪贴板）");
   } else fail("能力映射错误：" + JSON.stringify(st.capabilities));
   if (Array.isArray(st.apiPaths) && st.apiPaths.some(function (op) { return op.path === "/api/setup/check" && op.method === "GET"; }) && st.apiPaths.length === snapIds.length) {
     pass("renderApi 数据为派生真实 paths，不是空表");
@@ -603,36 +614,36 @@ async function runUnit() {
     pass("home-controller + setup-actions 读取并保存第四/五热键 hotkey_ocr 与 hotkey_annotate，保存成功时清空 hotkeyCaptureWarning");
   } else fail("home-controller hotkey_ocr/hotkey_annotate 保存异常：" + JSON.stringify({ initOcr: st.hotkey_ocr, initAnnotate: st.hotkey_annotate, savedKeys: savedKeys, afterOcr: afterKeys.hotkey_ocr, afterAnnotate: afterKeys.hotkey_annotate, warn: afterKeys.hotkeyCaptureWarning }));
 
-  /* 一键装齐：POST 一次（无请求体）→ 进行中按 setup/check 重读 → 结束即停；模型就绪仍只看 check.asr/ollama */
+  /* 一键装齐：POST 一次（无请求体）→ 进行中按 setup/check 重读 → 结束即停；模型就绪仍只看 check.asr/ollama/nmt */
   setupWorld.onCheck = function (check, n) {
     if (check.install_all.state !== "running") return check;
     if (check.install_all.current === "ollama_install") {
-      return setupCheckBody({ install_all: installAllBody("running", ["done", "done", "running"], {
+      return setupCheckBody({ install_all: installAllBody("running", ["skipped", "done", "done", "running"], {
         current: "ollama_pull",
         steps: { ollama_pull: { message: "下载中", progress: { completed_bytes: 5, total_bytes: null, percent: null, stage: "pull" } } }
       }) });
     }
-    return setupCheckBody({ install_all: installAllBody("done", ["skipped", "done", "done", "done", "done"]) });
+    return setupCheckBody({ install_all: installAllBody("done", ["skipped", "skipped", "done", "done", "done", "done"]) });
   };
   await setupCtl.hooks.onInstallAll();
   const afterPost = setupView.getState();
   if (setupWorld.installPosts === 1 && setupWorld.installBodies[0] == null && afterPost.installAll.state === "running" && afterPost.installAll.current === "ollama_install" && setupCtl._debug.polling() === true) {
     pass("一键装齐只 POST 一次 install-all（无请求体），202 状态立即进视图并开始重读");
   } else fail("install-all 请求或 202 映射错误：" + JSON.stringify({ posts: setupWorld.installPosts, bodies: setupWorld.installBodies, installAll: afterPost.installAll }));
-  await waitFor(function () { const ia = setupView.getState().installAll; return ia.steps[2].state === "running"; });
-  const stepProgress = setupView.getState().installAll.steps[2].progress;
-  if (stepProgress && stepProgress.percent == null && stepProgress.receivedLabel === "5 B" && stepProgress.totalLabel == null && setupView.getState().installAll.steps[2].message === "下载中") {
+  await waitFor(function () { const ia = setupView.getState().installAll; return ia.steps[3].state === "running"; });
+  const stepProgress = setupView.getState().installAll.steps[3].progress;
+  if (stepProgress && stepProgress.percent == null && stepProgress.receivedLabel === "5 B" && stepProgress.totalLabel == null && setupView.getState().installAll.steps[3].message === "下载中") {
     pass("步骤进度只换算服务端字节，未给 percent 时不编造百分比");
-  } else fail("步骤进度映射错误：" + JSON.stringify(setupView.getState().installAll.steps[2]));
+  } else fail("步骤进度映射错误：" + JSON.stringify(setupView.getState().installAll.steps[3]));
   const doneOk = await waitFor(function () { return setupView.getState().installAll.state === "done" && setupCtl._debug.polling() === false; });
   const afterDone = setupView.getState();
-  if (doneOk && afterDone.installAll.steps.map(function (x) { return x.state; }).join(",") === "skipped,done,done,done,done" && afterDone.asr.status === "missing" && setupWorld.installPosts === 1) {
+  if (doneOk && afterDone.installAll.steps.map(function (x) { return x.state; }).join(",") === "skipped,skipped,done,done,done,done" && afterDone.asr.status === "missing" && setupWorld.installPosts === 1) {
     pass("装齐结束后停止重读；模型行仍按 check.asr 显示，不以装齐完成冒充就绪");
   } else fail("装齐结束映射或停读错误：" + JSON.stringify({ done: doneOk, installAll: afterDone.installAll, asr: afterDone.asr, polling: setupCtl._debug.polling() }));
 
   setupWorld.onCheck = function (check) {
     if (check.install_all.state !== "running") return check;
-    return setupCheckBody({ install_all: installAllBody("failed", ["skipped", "done", "skipped", "failed"], {
+    return setupCheckBody({ install_all: installAllBody("failed", ["skipped", "skipped", "done", "skipped", "failed"], {
       current: "asr_runtime_install",
       steps: { asr_runtime_install: { message: "安装识别运行环境失败：网络不可达" } }
     }) });
@@ -640,7 +651,7 @@ async function runUnit() {
   await setupCtl.hooks.onInstallAll();
   const failedOk = await waitFor(function () { return setupView.getState().installAll.state === "failed" && setupCtl._debug.polling() === false; });
   const afterFail = setupView.getState().installAll;
-  if (failedOk && afterFail.current === "asr_runtime_install" && afterFail.steps[3].state === "failed" && afterFail.steps[3].message.indexOf("网络不可达") >= 0 && afterFail.steps[4].state === "pending" && setupWorld.installPosts === 2) {
+  if (failedOk && afterFail.current === "asr_runtime_install" && afterFail.steps[4].state === "failed" && afterFail.steps[4].message.indexOf("网络不可达") >= 0 && afterFail.steps[5].state === "pending" && setupWorld.installPosts === 2) {
     pass("某步失败即停在该步：失败步与原因进视图，后续步保持待执行，停止重读");
   } else fail("装齐失败映射错误：" + JSON.stringify({ ok: failedOk, installAll: afterFail, posts: setupWorld.installPosts }));
   setupWorld.onCheck = null;
@@ -2100,12 +2111,13 @@ async function runUnit() {
 
   /* loadAll 竞态防护：慢的旧请求晚于新请求返回时不得覆盖新状态 */
   let slowCheckResolve = null;
-  let raceCallCount = 0;
+  let raceCheckCount = 0;
+  let raceConfigCount = 0;
   const raceFetch = function (url) {
     const u = String(url);
     if (u.indexOf("/api/setup/check") >= 0) {
-      raceCallCount += 1;
-      if (raceCallCount === 1) {
+      raceCheckCount += 1;
+      if (raceCheckCount === 1) {
         return new Promise(function (resolve) {
           slowCheckResolve = function () {
             resolve(jsonRes(200, setupCheckBody({ asr: Object.assign({}, setupCheckBody().asr, { message: "旧慢响应" }) })));
@@ -2115,12 +2127,13 @@ async function runUnit() {
       return Promise.resolve(jsonRes(200, setupCheckBody({ asr: Object.assign({}, setupCheckBody().asr, { message: "最新响应" }) })));
     }
     if (u.indexOf("/api/v1/config") >= 0) {
+      raceConfigCount += 1;
       return Promise.resolve(jsonRes(200, {
         polish_enabled: true,
         custom_keywords: [],
         translate_lang_pair: "zh-en",
         translate_auto_enabled: true,
-        hotkey_voice: raceCallCount === 1 ? "ctrl+alt+1" : "ctrl+alt+2",
+        hotkey_voice: raceConfigCount === 1 ? "ctrl+alt+1" : "ctrl+alt+2",
         hotkey_screenshot: "ctrl+alt+x",
         hotkey_ocr: "ctrl+alt+o",
         hotkey_repeat: "ctrl+alt+r"
@@ -2141,6 +2154,7 @@ async function runUnit() {
   const slowLoad = raceCtl.loadAll();
   const fastLoad = raceCtl.loadAll();
   await fastLoad;
+  await raceCtl._debug.whenBackgroundIdle();
   slowCheckResolve();
   await slowLoad;
   if (raceView.getState().asr.message === "最新响应" && raceView.getState().hotkey_voice === "ctrl+alt+2") {
@@ -2271,11 +2285,12 @@ async function runUnit() {
   }
   lanFailWorld.failCheck = true;
   await lanFailCtl.loadAll();
-  const afterCoreFail = lanFailView.getState();
-  if (afterCoreFail.connection === "error" && /设置检查内部异常/.test(afterCoreFail.connectionError || "")) {
-    pass("loadAll 核心接口（setup/check）失败仍显式进入 connection=error");
+  await lanFailCtl._debug.whenBackgroundIdle();
+  const afterCheckFail = lanFailView.getState();
+  if (afterCheckFail.connection === "connected" && /设置检查内部异常/.test(afterCheckFail.statusNotice || "")) {
+    pass("首屏解耦后慢接口 setup/check 失败仅呈报 statusNotice，不打断已连接的 workbench");
   } else {
-    fail("loadAll 核心接口失败未进入 error：" + JSON.stringify({ connection: afterCoreFail.connection, err: afterCoreFail.connectionError }));
+    fail("loadAll 慢接口 setup/check 容错异常：" + JSON.stringify({ connection: afterCheckFail.connection, notice: afterCheckFail.statusNotice }));
   }
   lanFailCtl.destroy();
 
@@ -2573,19 +2588,20 @@ async function runUnit() {
     pass("onChangeAudioInput 持久化指定麦克风与空串默认、置 audioInputSaved，失败显式写 audioInputError");
   } else fail("onChangeAudioInput 行为异常：" + JSON.stringify({ afterMicSave: afterMicSave.audio_input_device, afterMicDefault: afterMicDefault.audio_input_device, micSaveThrew: micSaveThrew, err: afterMicFail.audioInputError }));
 
-  /* onToggleTheme：默认归一化 light、落盘、连点乱序（旧成功与旧失败均拦截）、当前失败回滚、并发非主题写不闪回 */
+  /* onToggleTheme：非法值归一化 system、落盘、连点乱序（旧成功与旧失败均拦截）、当前失败回滚、并发非主题写不闪回 */
   await atCtl.hooks.onToggleTheme({ theme: "invalid_value" });
-  if (atView.getState().theme === "light" && audioThemeWorld.serverConfig.ui_theme === "light") {
-    pass("onToggleTheme 对非法主题默认归一化 light 并经 /api/v1/config 持久化");
-  } else fail("onToggleTheme 归一化/持久化异常：" + JSON.stringify({ theme: atView.getState().theme, server: audioThemeWorld.serverConfig.ui_theme }));
+  if (atView.getState().themePref === "system" && audioThemeWorld.serverConfig.ui_theme === "system") {
+    pass("onToggleTheme 对非法主题默认归一化 system 并经 /api/v1/config 持久化");
+  } else fail("onToggleTheme 归一化/持久化异常：" + JSON.stringify({ pref: atView.getState().themePref, theme: atView.getState().theme, server: audioThemeWorld.serverConfig.ui_theme }));
 
-  /* 模拟 home.js 先行乐观翻转 view.theme=dark 后，本次持久化失败且仍 isCurrent → 回滚为 light */
+  /* 先落盘为 light，再模拟 home.js 先行乐观翻转 view.theme=dark/themePref=dark 后持久化失败 → 回滚为 light */
+  await atCtl.hooks.onToggleTheme({ theme: "light" });
   audioThemeWorld.failNextPost = "配置保存失败";
-  atView.setState({ theme: "dark" });
+  atView.setState({ theme: "dark", themePref: "dark" });
   await atCtl.hooks.onToggleTheme({ theme: "dark" });
-  if (atView.getState().theme === "light" && /配置保存失败/.test(atView.getState().statusNotice || "")) {
+  if (atView.getState().themePref === "light" && atView.getState().theme === "light" && /配置保存失败/.test(atView.getState().statusNotice || "")) {
     pass("onToggleTheme 持久化失败且仍为最新请求时回滚主题至已落盘值并提示错误");
-  } else fail("onToggleTheme 失败回滚异常：" + JSON.stringify({ theme: atView.getState().theme, notice: atView.getState().statusNotice }));
+  } else fail("onToggleTheme 失败回滚异常：" + JSON.stringify({ pref: atView.getState().themePref, theme: atView.getState().theme, notice: atView.getState().statusNotice }));
 
   /* 主题连点乱序：Click1(dark) 晚于 Click2(light) 返回成功 → 不得闪回 dark */
   audioThemeWorld.delayThemePosts = true;
@@ -3792,346 +3808,281 @@ async function runUnit() {
     }));
   }
 
-  /* 3. OCR 预处理预设与预览业务接线单测（map-setup / 防抖合并 / previewReqId & 新图切图 ocrReqId 竞态 / 清图与 destroy 取消 / 非乐观保存锁与失败保草稿 / submitImage preprocess_params 与 ocr_meta） */
-  const ocrMapState = B.applyConfig({}, {
-    ocr_preprocess_presets: [
-      { id: "p1", name: "深底反色", enabled: true, invert: true, contrast: 1.65, brightness: 1.05, sharpen: 0.8, binarize_mode: "off", threshold: 128 }
-    ],
-    ocr_preprocess_starter_templates: [
-      { key: "dark_invert", label: "深底反色", suggested_name: "深底反色终端", params: { invert: true, contrast: 1.65, brightness: 1.05, sharpen: 0.8, binarize_mode: "off", threshold: 128 } }
-    ]
+  /* 3. v3.6 新增核心业务单测：NMT 映射与独立下载轮询 / 首屏 config 解耦与慢接口隔离 / 三态主题与 matchMedia 监听清理 / 同步主窗桥接预挂载缓冲 / 清爽图译 submitImage & clearOcr */
+
+  /* 3a. map-setup NMT 映射 + 三态 ui_theme + 废弃键过滤 */
+  const v36ConfigState = B.applyConfig({ theme: "dark", themePref: "system" }, { ui_theme: "system", translate_lang_pair: "zh-en" });
+  const v36NmtMapped = B.mapNmt({
+    status: "downloading",
+    models_present: false,
+    missing_pairs: ["en_zh"],
+    size_label: "162 MB",
+    progress: { completed_bytes: 80 * 1024 * 1024, total_bytes: 160 * 1024 * 1024, percent: 50, stage: "download" },
+    message: "下载 en_zh 中"
   });
-  const legalOcrPatch = B.pickLegalConfig({
-    ocr_preprocess_presets: ocrMapState.ocr_preprocess_presets,
-    ocr_preprocess_starter_templates: [{ key: "dark_invert" }]
-  });
+  const v36Legal = B.pickLegalConfig({ ui_theme: "system", ocr_preprocess_presets: [{ id: "bad" }] });
   if (
-    Array.isArray(ocrMapState.ocr_preprocess_presets) && ocrMapState.ocr_preprocess_presets.length === 1
-    && ocrMapState.ocr_preprocess_presets[0].id === "p1"
-    && Array.isArray(ocrMapState.ocrStarterTemplates) && ocrMapState.ocrStarterTemplates.length === 1
-    && ocrMapState.ocrStarterTemplates[0].key === "dark_invert"
-    && Object.prototype.hasOwnProperty.call(legalOcrPatch, "ocr_preprocess_presets")
-    && !Object.prototype.hasOwnProperty.call(legalOcrPatch, "ocr_preprocess_starter_templates")
+    v36ConfigState.themePref === "system" && v36ConfigState.theme === "dark"
+    && v36NmtMapped.status === "downloading" && v36NmtMapped.modelsPresent === false
+    && v36NmtMapped.missingPairs.join(",") === "en_zh"
+    && v36NmtMapped.progress && v36NmtMapped.progress.percent === 50
+    && v36Legal.ui_theme === "system" && !Object.prototype.hasOwnProperty.call(v36Legal, "ocr_preprocess_presets")
   ) {
-    pass("map-setup 映射 ocr_preprocess_presets 与只读 ocrStarterTemplates，且 pickLegalConfig 仅放行可写预设字段");
+    pass("map-setup 正确映射三态 ui_theme（system 不覆写已有有效主题）、mapNmt 进度与拦截旧键");
   } else {
-    fail("map-setup OCR 预设字段映射或只读隔离异常：" + JSON.stringify({ mapped: ocrMapState, legal: legalOcrPatch }));
+    fail("map-setup v3.6 映射异常：" + JSON.stringify({ cfg: v36ConfigState, nmt: v36NmtMapped, legal: v36Legal }));
   }
 
-  const ocrWorld = createWorld();
-  const ocrTimers = [];
-  let ocrNextTimer = 1;
-  function ocrFakeSetTimeout(fn, ms) {
-    const id = ocrNextTimer++;
-    ocrTimers.push({ id: id, fn: fn, ms: ms, cleared: false });
-    return id;
-  }
-  function ocrFakeClearTimeout(id) {
-    ocrTimers.forEach(function (t) { if (t.id === id) t.cleared = true; });
-  }
-  function ocrFlushTimers() {
-    const active = ocrTimers.filter(function (t) { return !t.cleared; });
-    active.forEach(function (t) { t.cleared = true; t.fn(); });
-  }
-
-  const previewDeferreds = [];
-  const ocrSubmitDeferreds = [];
-  const configDeferreds = [];
-  ocrWorld.routes.push({
-    method: "POST",
-    path: "/api/v1/ocr/preview",
-    handler: function (rec) {
-      let resolveFn;
-      const p = new Promise(function (resolve) { resolveFn = resolve; });
-      previewDeferreds.push({ rec: rec, resolve: resolveFn });
-      return p;
-    }
-  });
-  ocrWorld.routes.push({
-    method: "POST",
-    path: "/api/v1/ocr-translate",
-    handler: function (rec) {
-      let resolveFn;
-      const p = new Promise(function (resolve) { resolveFn = resolve; });
-      ocrSubmitDeferreds.push({ rec: rec, resolve: resolveFn });
-      return p;
-    }
-  });
-  ocrWorld.routes.push({
-    method: "POST",
-    path: "/api/v1/config",
-    handler: function (rec) {
-      let resolveFn;
-      const p = new Promise(function (resolve) { resolveFn = resolve; });
-      configDeferreds.push({ rec: rec, resolve: resolveFn });
-      return p;
-    }
-  });
-
-  const ocrHttp = B.createHttp({ catalog: catalog, context: localCtx, fetch: ocrWorld.fetch, origin: localCtx.origin });
-  const ocrCtl = B.createHomeController({
-    client: ocrHttp,
+  /* 3b. 首屏仅等 GET /api/v1/config 渲染 + 慢接口延迟/失败绝不阻塞或覆写主题 */
+  const decoupleWorld = createWorld();
+  let resolveSlowCheck, rejectSlowCheck, resolveSlowHist, resolveSlowLan, resolveSlowAudio;
+  decoupleWorld.routes = [
+    { method: "GET", path: "/api/v1/config", handler: function () { return jsonRes(200, { ui_theme: "system", translate_lang_pair: "zh-en", translate_auto_enabled: true }); } },
+    { method: "GET", path: "/api/setup/check", handler: function () { return new Promise(function (res, rej) { resolveSlowCheck = res; rejectSlowCheck = rej; }); } },
+    { method: "GET", path: "/api/v1/history", handler: function () { return new Promise(function (res) { resolveSlowHist = res; }); } },
+    { method: "GET", path: "/api/v1/lan-access", handler: function () { return new Promise(function (res) { resolveSlowLan = res; }); } },
+    { method: "GET", path: "/api/v1/audio-inputs", handler: function () { return new Promise(function (res) { resolveSlowAudio = res; }); } }
+  ];
+  const decoupleHttp = B.createHttp({ catalog: catalog, context: localCtx, fetch: decoupleWorld.fetch, origin: localCtx.origin });
+  let fakeDarkMatches = true;
+  const fakeMediaListeners = [];
+  const fakeMatchMedia = function () {
+    return {
+      get matches() { return fakeDarkMatches; },
+      addEventListener: function (_ev, fn) { fakeMediaListeners.push(fn); },
+      removeEventListener: function (_ev, fn) {
+        const idx = fakeMediaListeners.indexOf(fn);
+        if (idx >= 0) fakeMediaListeners.splice(idx, 1);
+      }
+    };
+  };
+  const decoupleCtl = B.createHomeController({
+    client: decoupleHttp,
     context: localCtx,
     catalog: catalog,
-    previewDebounceMs: 180,
-    setTimeout: ocrFakeSetTimeout,
-    clearTimeout: ocrFakeClearTimeout
+    matchMedia: fakeMatchMedia
   });
-  const ocrView = fakeView(catalogCtx.window.V3.defaults.homeState());
-  ocrCtl.bind(ocrView);
-
-  /* 3a. 新图 0ms 立即发预览 + 180ms 滑块防抖合并 + 单调 previewReqId 丢弃迟到响应 */
-  const imgA = new Blob(["img-a"], { type: "image/png" });
-  const imgB = new Blob(["img-b"], { type: "image/png" });
-  const pNew1 = ocrCtl.hooks.onRequestPreprocessPreview({
-    file: imgA,
-    params: { invert: false, contrast: 1.0, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-    immediate: true
-  });
-  if (previewDeferreds.length === 1 && ocrView.getState().ocr.previewPhase === "loading" && !ocrCtl._debug.previewDebouncePending()) {
-    pass("新图选入 0ms 立即发起 POST /api/v1/ocr/preview（不等待防抖）");
-  } else {
-    fail("新图选入未 0ms 立即发预览：" + JSON.stringify({ count: previewDeferreds.length, phase: ocrView.getState().ocr.previewPhase }));
-  }
-
-  /* 连续 3 次同图滑块拖动（immediate:false）应在 180ms 内合并为最后 1 次 */
-  const pSlide1 = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgA, params: { invert: false, contrast: 1.2, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 }, immediate: false });
-  const pSlide2 = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgA, params: { invert: false, contrast: 1.6, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 }, immediate: false });
-  const pSlide3 = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgA, params: { invert: true, contrast: 2.1, brightness: 1.0, sharpen: 0.5, binarize_mode: "otsu", threshold: 128 }, immediate: false });
-  const lastPreviewTimer = ocrTimers[ocrTimers.length - 1];
-  const callsBeforeFlush = previewDeferreds.length;
-  ocrFlushTimers();
-  const callsAfterFlush = previewDeferreds.length;
-  const flushedParams = JSON.parse(previewDeferreds[1].rec.body.get("preprocess_params"));
+  const decoupleView = fakeView(Object.assign({}, catalogCtx.window.V3.defaults.homeState(), { theme: "dark", themePref: "system" }));
+  decoupleCtl.bind(decoupleView);
+  await decoupleCtl.start();
+  const afterFastConfig = decoupleView.getState();
   if (
-    callsBeforeFlush === 1
-    && callsAfterFlush === 2
-    && lastPreviewTimer && lastPreviewTimer.ms === 180
-    && flushedParams.contrast === 2.1
-    && flushedParams.binarize_mode === "otsu"
+    afterFastConfig.connection === "connected"
+    && afterFastConfig.theme === "dark"
+    && afterFastConfig.themePref === "system"
+    && afterFastConfig.translate_lang_pair === "zh-en"
+    && afterFastConfig.asr.status === "unknown"
   ) {
-    pass("滑块连续拖动经 180ms 防抖合并为单次预览请求，且仅发送最终参数");
+    pass("首屏 loadAll() 仅阻塞 GET /api/v1/config 立即进入 connected 且保留 SSR/系统深色主题（不等慢探测）");
   } else {
-    fail("滑块 180ms 防抖合并异常：" + JSON.stringify({ before: callsBeforeFlush, after: callsAfterFlush, ms: lastPreviewTimer && lastPreviewTimer.ms, params: flushedParams }));
-  }
-
-  /* 乱序回包：先回最后 1 次（新），再回第 1 次（旧），单调 previewReqId 必须丢弃旧回包 */
-  const latestSlideIdx = previewDeferreds.length - 1;
-  previewDeferreds[latestSlideIdx].resolve(jsonRes(200, {
-    ok: true, media_type: "image/png", image_base64: "TkVX",
-    image_width: 640, image_height: 360, preview_width: 640, preview_height: 360, otsu_threshold: 144
-  }));
-  for (let pi = 1; pi < latestSlideIdx; pi += 1) {
-    previewDeferreds[pi].resolve(jsonRes(200, {
-      ok: true, media_type: "image/png", image_base64: "TUlE",
-      image_width: 10, image_height: 10, preview_width: 10, preview_height: 10, otsu_threshold: null
+    fail("首屏 config 解耦失败：" + JSON.stringify({
+      conn: afterFastConfig.connection, theme: afterFastConfig.theme, pref: afterFastConfig.themePref, asr: afterFastConfig.asr
     }));
   }
-  await pSlide3;
-  await pSlide1;
-  await pSlide2;
-  previewDeferreds[0].resolve(jsonRes(200, {
-    ok: true, media_type: "image/png", image_base64: "T0xE",
-    image_width: 100, image_height: 100, preview_width: 100, preview_height: 100, otsu_threshold: 50
-  }));
-  await pNew1;
+  /* 模拟慢 setup/check 失败：仅写 statusNotice，绝不把 connection 打回 error，绝不覆写主题 */
+  resolveSlowCheck(jsonRes(500, { ok: false, error: "internal", message: "慢探测超时" }));
+  resolveSlowHist(jsonRes(200, { records: [], total: 0, skipped_malformed: 0 }));
+  resolveSlowLan(jsonRes(200, { port: 17945, token: "t", token_masked: "t", entries: [], message: "" }));
+  resolveSlowAudio(jsonRes(200, { default_device: null, devices: [] }));
+  await decoupleCtl._debug.whenBackgroundIdle();
+  const afterSlowFail = decoupleView.getState();
   if (
-    ocrView.getState().ocr.previewPhase === "ready"
-    && ocrView.getState().ocr.processedPreviewUrl === "data:image/png;base64,TkVX"
-    && ocrView.getState().ocr.imageWidth === 640
-    && ocrView.getState().ocr.otsuThreshold === 144
+    afterSlowFail.connection === "connected"
+    && afterSlowFail.theme === "dark"
+    && afterSlowFail.themePref === "system"
+    && /慢探测超时/.test(afterSlowFail.statusNotice || "")
   ) {
-    pass("单调 previewReqId 丢弃迟到预览响应，新预览图与 Otsu 阈值不被旧包覆盖");
+    pass("慢接口 setup/check 失败仅呈报 statusNotice，不阻塞首屏、不退回 error 态且不覆写主题");
   } else {
-    fail("单调 previewReqId 未拦住迟到预览响应：" + JSON.stringify(ocrView.getState().ocr));
-  }
-
-  /* 3b. 切换新图同步递增 ocrReqId 丢弃旧图在途 OCR 响应 + submitImage preprocess_params & ocr_meta 映射 */
-  const draftParamsObj = { invert: true, contrast: 1.8, brightness: 1.0, sharpen: 0.4, binarize_mode: "off", threshold: 128 };
-  const pOldOcr = ocrCtl.hooks.onSubmitImage({ file: imgA, mode: "raw", panel: "ocr", preprocess_params: draftParamsObj });
-  const ocrReqIdBeforeSwitch = ocrCtl._debug.getOcrReqId();
-  const draftSentRaw = ocrSubmitDeferreds[0].rec.body.get("preprocess_params");
-  /* 在旧图 OCR 在途期间切入新图 imgB（触发 0ms 预览并递增 ocrReqId） */
-  const pNewFilePreview = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgB, params: draftParamsObj, immediate: true });
-  const ocrReqIdAfterSwitch = ocrCtl._debug.getOcrReqId();
-  previewDeferreds[previewDeferreds.length - 1].resolve(jsonRes(200, {
-    ok: true, media_type: "image/png", image_base64: "SU1HQg==",
-    image_width: 320, image_height: 180, preview_width: 320, preview_height: 180, otsu_threshold: null
-  }));
-  await pNewFilePreview;
-  /* 迟到的旧图 OCR 响应到达：必须被丢弃，不得写入 ocr_text 或覆盖 phase */
-  ocrSubmitDeferreds[0].resolve(jsonRes(200, {
-    ok: true, mode: "raw", text: "OLD IMAGE TEXT", ocr_text: "OLD IMAGE TEXT",
-    ocr_meta: { run_mode: "draft_params", matched_preset_id: null, matched_preset_name: "当前调参草稿", matched_rank: null, confidence: 90, elapsed_ms: 12, early_stopped: false, fallback_to_original: false, attempts: [] }
-  }));
-  await pOldOcr;
-  if (
-    draftSentRaw && JSON.parse(draftSentRaw).contrast === 1.8
-    && ocrReqIdAfterSwitch > ocrReqIdBeforeSwitch
-    && ocrView.getState().ocr.ocr_text !== "OLD IMAGE TEXT"
-  ) {
-    pass("切换新图同步递增 ocrReqId，丢弃上一张图片的迟到在途 OCR 响应");
-  } else {
-    fail("切新图未递增 ocrReqId 或未丢弃旧图 OCR 响应：" + JSON.stringify({
-      before: ocrReqIdBeforeSwitch, after: ocrReqIdAfterSwitch, ocr: ocrView.getState().ocr
+    fail("慢接口失败隔离异常：" + JSON.stringify({
+      conn: afterSlowFail.connection, theme: afterSlowFail.theme, notice: afterSlowFail.statusNotice
     }));
   }
 
-  /* 正常草稿试识别与预设链路识别映射 ocr_meta 与 lastRunKind */
-  const pDraftRun = ocrCtl.hooks.onSubmitImage({ file: imgB, mode: "raw", panel: "ocr", preprocess_params: draftParamsObj });
-  ocrSubmitDeferreds[1].resolve(jsonRes(200, {
-    ok: true, mode: "raw", text: "NEW DRAFT TEXT", ocr_text: "NEW DRAFT TEXT",
-    ocr_meta: { run_mode: "draft_params", matched_preset_id: null, matched_preset_name: "当前调参草稿", matched_rank: null, confidence: 95, elapsed_ms: 19, early_stopped: false, fallback_to_original: false, attempts: [{ preset_id: null, label: "当前调参草稿", rank: null, confidence: 95, score: 95, valid_chars: 12, accepted: true }] }
-  }));
-  await pDraftRun;
-  const draftResState = ocrView.getState().ocr;
-  const pChainRun = ocrCtl.hooks.onSubmitImage({ file: imgB, mode: "translate", lang_pair: "zh-en", panel: "ocr" });
-  const chainHasParams = ocrSubmitDeferreds[2].rec.body.has("preprocess_params");
-  ocrSubmitDeferreds[2].resolve(jsonRes(200, {
+  /* 3c. matchMedia 实时跟随系统深浅色切换 + 锁定浅/深色时忽略系统事件 + destroy 卸载监听 */
+  fakeDarkMatches = false;
+  fakeMediaListeners.slice().forEach(function (fn) { fn({ matches: false }); });
+  const afterOsLight = decoupleView.getState();
+  decoupleCtl.applyHostTheme("dark", "dark");
+  fakeDarkMatches = false;
+  fakeMediaListeners.slice().forEach(function (fn) { fn({ matches: false }); });
+  const afterLockedDark = decoupleView.getState();
+  const hasListenerBeforeDestroy = decoupleCtl._debug.hasMediaListener();
+  decoupleCtl.destroy();
+  if (
+    afterOsLight.themePref === "system" && afterOsLight.theme === "light"
+    && afterLockedDark.themePref === "dark" && afterLockedDark.theme === "dark"
+    && hasListenerBeforeDestroy === true
+    && decoupleCtl._debug.hasMediaListener() === false
+    && fakeMediaListeners.length === 0
+  ) {
+    pass("matchMedia 在 themePref=system 时实时更新主题、锁定态忽略系统切换且 destroy 彻底解绑防泄漏");
+  } else {
+    fail("matchMedia 跟随或解绑异常：" + JSON.stringify({
+      afterOsLight: { pref: afterOsLight.themePref, theme: afterOsLight.theme },
+      afterLockedDark: { pref: afterLockedDark.themePref, theme: afterLockedDark.theme },
+      listeners: fakeMediaListeners.length
+    }));
+  }
+
+  /* 3d. 独立 NMT 下载（setup_nmt_download_api_setup_nmt_download_post）触发持续轮询直到终态（B5 闭合） */
+  const nmtWorld = createWorld();
+  let nmtCheckCount = 0;
+  let nmtDownloadPosts = 0;
+  nmtWorld.routes = [
+    { method: "GET", path: "/api/v1/config", handler: function () { return jsonRes(200, { ui_theme: "system" }); } },
+    { method: "GET", path: "/api/v1/history", handler: function () { return jsonRes(200, { records: [], total: 0, skipped_malformed: 0 }); } },
+    { method: "GET", path: "/api/v1/lan-access", handler: function () { return jsonRes(200, { port: 17945, token: "t", token_masked: "t", entries: [], message: "" }); } },
+    { method: "GET", path: "/api/v1/audio-inputs", handler: function () { return jsonRes(200, { default_device: null, devices: [] }); } },
+    {
+      method: "POST",
+      path: "/api/setup/nmt/download",
+      handler: function () {
+        nmtDownloadPosts += 1;
+        return jsonRes(202, {
+          task_id: "nmt-1",
+          kind: "nmt_download",
+          state: "running",
+          progress: { completed_bytes: 10, total_bytes: 100, percent: 10, stage: "download" },
+          message: "开始下载 NMT",
+          started_at: "2026-12-29T00:00:00+00:00"
+        });
+      }
+    },
+    {
+      method: "GET",
+      path: "/api/setup/check",
+      handler: function () {
+        nmtCheckCount += 1;
+        if (nmtCheckCount === 1) {
+          return jsonRes(200, setupCheckBody({ nmt: { status: "missing", models_present: false, missing_pairs: ["en_zh", "zh_en"], size_label: null, progress: null, message: "未下载" } }));
+        }
+        if (nmtCheckCount === 2) {
+          return jsonRes(200, setupCheckBody({ nmt: { status: "downloading", models_present: false, missing_pairs: ["zh_en"], size_label: null, progress: { completed_bytes: 60, total_bytes: 100, percent: 60, stage: "download" }, message: "下载 60%" } }));
+        }
+        return jsonRes(200, setupCheckBody({ nmt: { status: "ready", models_present: true, missing_pairs: [], size_label: "162 MB", progress: null, message: "" } }));
+      }
+    }
+  ];
+  const nmtHttp = B.createHttp({ catalog: catalog, context: localCtx, fetch: nmtWorld.fetch, origin: localCtx.origin });
+  const nmtCtl = B.createHomeController({ client: nmtHttp, context: localCtx, catalog: catalog, pollInterval: 10 });
+  const nmtView = fakeView(catalogCtx.window.V3.defaults.homeState());
+  nmtCtl.bind(nmtView);
+  await nmtCtl.start();
+  await nmtCtl._debug.whenBackgroundIdle();
+  await nmtCtl.hooks.onDownloadNmt();
+  const nmtMidPolling = nmtCtl._debug.polling();
+  const nmtFinished = await waitFor(function () {
+    return nmtView.getState().nmt && nmtView.getState().nmt.status === "ready" && nmtCtl._debug.polling() === false;
+  }, 2000);
+  nmtCtl.destroy();
+  if (nmtDownloadPosts === 1 && nmtMidPolling === true && nmtFinished && nmtCheckCount >= 3 && nmtView.getState().nmt.modelsPresent === true) {
+    pass("独立 onDownloadNmt 走 setup_nmt_download 并在 downloading 期间持续轮询直到 ready 后停表（B5 闭合）");
+  } else {
+    fail("独立 NMT 下载轮询异常：" + JSON.stringify({ posts: nmtDownloadPosts, midPoll: nmtMidPolling, finished: nmtFinished, checks: nmtCheckCount, nmt: nmtView.getState().nmt }));
+  }
+
+  /* 3e. bootstrap.js 同步主窗桥接 __v3Navigate / __v3ApplyTheme 预挂载缓冲与绑定消费（R1 根治） */
+  const bridgeDoc = {
+    documentElement: { dataset: { theme: "light", themePref: "system" } },
+    _initBgRemoved: false,
+    getElementById: function (id) {
+      if (id === "v3-initial-bg" && !bridgeDoc._initBgRemoved) {
+        return { parentNode: { removeChild: function () { bridgeDoc._initBgRemoved = true; } } };
+      }
+      if (id === "app") return { id: "app" };
+      return null;
+    },
+    querySelectorAll: function () { return []; }
+  };
+  const bridgeWin = { document: bridgeDoc, addEventListener: function () {} };
+  const bridge = B.installWindowBridge(bridgeWin, bridgeDoc);
+  const navPreAccepted = bridgeWin.__v3Navigate("/setup");
+  const themePreAccepted = bridgeWin.__v3ApplyTheme("system", "dark");
+  const preDomTheme = bridgeDoc.documentElement.dataset.theme;
+  const preDomPref = bridgeDoc.documentElement.dataset.themePref;
+  const preInitBgRemoved = bridgeDoc._initBgRemoved;
+  const flushedEvents = [];
+  bridge.bind({
+    applyHostTheme: function (p, e) { flushedEvents.push("theme:" + p + ":" + e); },
+    navigate: function (r) { flushedEvents.push("nav:" + r); return true; }
+  }, null);
+  bridgeWin.__v3Navigate("/ocr");
+  if (
+    navPreAccepted === true
+    && themePreAccepted === true
+    && preDomTheme === "dark" && preDomPref === "system" && preInitBgRemoved === true
+    && flushedEvents.join(",") === "theme:system:dark,nav:/setup,nav:/ocr"
+  ) {
+    pass("bootstrap 同步主窗桥接 __v3Navigate / __v3ApplyTheme 支持预挂载立即写 DOM 并于绑定后顺序消费（R1 闭合）");
+  } else {
+    fail("bootstrap 主窗桥接预挂载缓冲异常：" + JSON.stringify({
+      navPreAccepted, themePreAccepted, preDomTheme, preDomPref, preInitBgRemoved, flushedEvents
+    }));
+  }
+
+  /* 3f. 清爽图译 submitImage（不带 preprocess_params、记录 elapsedMs）与 onClearOcr 丢弃迟到响应 */
+  const cleanOcrWorld = createWorld();
+  const cleanOcrDeferreds = [];
+  cleanOcrWorld.routes = [
+    {
+      method: "POST",
+      path: "/api/v1/ocr-translate",
+      handler: function (rec) {
+        let resolveFn;
+        const p = new Promise(function (resolve) { resolveFn = resolve; });
+        cleanOcrDeferreds.push({ rec: rec, resolve: resolveFn });
+        return p;
+      }
+    }
+  ];
+  let fakeNowVal = 1000;
+  const cleanOcrHttp = B.createHttp({ catalog: catalog, context: localCtx, fetch: cleanOcrWorld.fetch, origin: localCtx.origin });
+  const cleanOcrCtl = B.createHomeController({
+    client: cleanOcrHttp,
+    context: localCtx,
+    catalog: catalog,
+    now: function () { return fakeNowVal; }
+  });
+  const cleanOcrView = fakeView(catalogCtx.window.V3.defaults.homeState());
+  cleanOcrCtl.bind(cleanOcrView);
+  const imgSample = new Blob(["png-clean"], { type: "image/png" });
+  const pClean1 = cleanOcrCtl.hooks.onSubmitImage({ file: imgSample, mode: "translate", lang_pair: "zh-en", panel: "ocr" });
+  fakeNowVal = 1185;
+  cleanOcrDeferreds[0].resolve(jsonRes(200, {
     ok: true, mode: "translate", lang_pair: "zh-en", source_lang: "en", target_lang: "zh", direction_mode: "auto",
-    ocr_text: "CHAIN TEXT", text: "链路译文",
-    ocr_meta: { run_mode: "preset_chain", matched_preset_id: "p1", matched_preset_name: "深底反色", matched_rank: 1, confidence: 91, elapsed_ms: 25, early_stopped: true, fallback_to_original: false, attempts: [{ preset_id: "p1", label: "深底反色", rank: 1, confidence: 91, score: 91, valid_chars: 9, accepted: true }] }
+    ocr_text: "RapidOCR line", text: "RapidOCR 译文"
   }));
-  await pChainRun;
-  const chainResState = ocrView.getState().ocr;
+  await pClean1;
+  const cleanOcrRes = cleanOcrView.getState().ocr;
+  const pCleanStale = cleanOcrCtl.hooks.onSubmitImage({ file: imgSample, mode: "raw", panel: "ocr" });
+  cleanOcrCtl.hooks.onClearOcr();
+  cleanOcrDeferreds[1].resolve(jsonRes(200, { ok: true, mode: "raw", ocr_text: "LATE", text: "LATE" }));
+  await pCleanStale;
+  cleanOcrCtl.destroy();
   if (
-    draftResState.lastRunKind === "draft"
-    && draftResState.ocr_meta && draftResState.ocr_meta.run_mode === "draft_params"
-    && chainHasParams === false
-    && chainResState.lastRunKind === "chain"
-    && chainResState.ocr_meta && chainResState.ocr_meta.run_mode === "preset_chain"
-    && chainResState.ocr_meta.matched_rank === 1
-    && chainResState.text === "链路译文"
+    !cleanOcrDeferreds[0].rec.body.has("preprocess_params")
+    && cleanOcrRes.phase === "result"
+    && cleanOcrRes.text === "RapidOCR 译文"
+    && cleanOcrRes.ocr_text === "RapidOCR line"
+    && cleanOcrRes.elapsedMs === 185
+    && cleanOcrView.getState().ocr.phase === "empty"
+    && cleanOcrView.getState().ocr.ocr_text === ""
   ) {
-    pass("submitImage 正确区分草稿 preprocess_params 与预设链路调用，并原样映射 ocr_meta 与 lastRunKind");
+    pass("清爽图译 submitImage 零 preprocess_params 负担、记录真实耗时，onClearOcr 丢弃在途迟到响应");
   } else {
-    fail("submitImage preprocess_params 或 ocr_meta 映射异常：" + JSON.stringify({ draftResState, chainResState, chainHasParams }));
-  }
-
-  /* 3c. onClearOcr 取消未触发防抖定时器并丢弃在途预览与 OCR 响应 */
-  const previewCallsBeforeClear = previewDeferreds.length;
-  const pDebCancel = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgB, params: draftParamsObj, immediate: false });
-  const ocrPendingBeforeClear = ocrCtl._debug.previewDebouncePending();
-  const pInFlightOcrBeforeClear = ocrCtl.hooks.onSubmitImage({ file: imgB, mode: "raw", panel: "ocr" });
-  ocrCtl.hooks.onClearOcr();
-  const ocrPendingRightAfterClear = ocrCtl._debug.previewDebouncePending();
-  ocrFlushTimers();
-  for (let pi = previewCallsBeforeClear; pi < previewDeferreds.length; pi += 1) {
-    previewDeferreds[pi].resolve(jsonRes(200, { ok: true, media_type: "image/png", image_base64: "TEFURQ==", image_width: 4, image_height: 4, preview_width: 4, preview_height: 4, otsu_threshold: null }));
-  }
-  await pDebCancel;
-  ocrSubmitDeferreds[3].resolve(jsonRes(200, { ok: true, mode: "raw", text: "LATE AFTER CLEAR", ocr_text: "LATE AFTER CLEAR", ocr_meta: null }));
-  await pInFlightOcrBeforeClear;
-  if (
-    ocrPendingBeforeClear === true
-    && ocrPendingRightAfterClear === false
-    && ocrCtl._debug.previewDebouncePending() === false
-    && previewDeferreds.length === previewCallsBeforeClear
-    && ocrView.getState().ocr.phase === "empty"
-    && ocrView.getState().ocr.ocr_text === ""
-    && ocrView.getState().ocr.processedPreviewUrl === ""
-  ) {
-    pass("onClearOcr 立即取消待触发防抖定时器、推进请求 ID 并丢弃迟到 OCR 响应");
-  } else {
-    fail("onClearOcr 取消竞态异常：" + JSON.stringify({
-      ocrPendingBeforeClear, ocrPendingRightAfterClear, pendingAfter: ocrCtl._debug.previewDebouncePending(),
-      previewBefore: previewCallsBeforeClear, previewAfter: previewDeferreds.length, ocr: ocrView.getState().ocr
-    }));
-  }
-
-  /* 3d. 非乐观 saveOcrPresets：在途写锁、重入保护、400 失败保旧列表并回显后端中文错、成功仅按回读更新 */
-  ocrView.setState({
-    ocr_preprocess_presets: [
-      { id: "orig-1", name: "原预设1", enabled: true, invert: true, contrast: 1.5, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 }
-    ]
-  });
-  const pSaveFail = ocrCtl.hooks.onSaveOcrPresets({
-    presets: [
-      { id: "orig-1", name: "原预设1", enabled: true, invert: true, contrast: 1.5, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-      { id: "p-2", name: "预设2", enabled: true, invert: false, contrast: 2.0, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-      { id: "p-3", name: "预设3", enabled: true, invert: false, contrast: 2.0, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-      { id: "p-4", name: "超限第4条", enabled: true, invert: false, contrast: 2.0, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 }
-    ],
-    action: "create",
-    targetId: "p-4"
-  });
-  /* 在途锁期间再次派发应被忽略且不乐观修改列表 */
-  const pSaveReentrant = ocrCtl.hooks.onSaveOcrPresets({ presets: [], action: "delete", targetId: "orig-1" });
-  const midSaveState = ocrView.getState();
-  const midConfigCalls = configDeferreds.length;
-  configDeferreds[0].resolve(jsonRes(400, { ok: false, error: "invalid_request", message: "最多只能同时启用 3 个 OCR 预处理预设" }));
-  for (let ci = 1; ci < configDeferreds.length; ci += 1) {
-    configDeferreds[ci].resolve(jsonRes(200, { ocr_preprocess_presets: [] }));
-  }
-  await pSaveFail;
-  await pSaveReentrant;
-  const afterFailState = ocrView.getState();
-  if (
-    midSaveState.ocr.savingPresets === true
-    && midSaveState.ocr_preprocess_presets.length === 1
-    && midConfigCalls === 1
-    && afterFailState.ocr.savingPresets === false
-    && afterFailState.ocr.presetsSaved === false
-    && afterFailState.ocr.presetsSaveError.indexOf("最多只能同时启用 3 个") >= 0
-    && afterFailState.ocr_preprocess_presets.length === 1
-    && afterFailState.ocr_preprocess_presets[0].id === "orig-1"
-  ) {
-    pass("saveOcrPresets 严格非乐观写锁：在途阻断重入、400 失败保留原列表并回显后端中文错误");
-  } else {
-    fail("saveOcrPresets 非乐观写锁或失败回滚异常：" + JSON.stringify({ mid: midSaveState.ocr, after: afterFailState.ocr, presets: afterFailState.ocr_preprocess_presets, calls: midConfigCalls }));
-  }
-
-  const pSaveOk = ocrCtl.hooks.onSaveOcrPresets({
-    presets: [
-      { id: "orig-1", name: "原预设1", enabled: true, invert: true, contrast: 1.5, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-      { id: "p-2", name: "低对比灰字", enabled: true, invert: false, contrast: 2.3, brightness: 1.15, sharpen: 1.5, binarize_mode: "otsu", threshold: 128 }
-    ],
-    action: "create",
-    targetId: "p-2"
-  });
-  configDeferreds[configDeferreds.length - 1].resolve(jsonRes(200, {
-    ocr_preprocess_presets: [
-      { id: "orig-1", name: "原预设1", enabled: true, invert: true, contrast: 1.5, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 },
-      { id: "p-2", name: "低对比灰字（服务端权威）", enabled: true, invert: false, contrast: 2.3, brightness: 1.15, sharpen: 1.5, binarize_mode: "otsu", threshold: 128 }
-    ]
-  }));
-  await pSaveOk;
-  if (
-    ocrView.getState().ocr.savingPresets === false
-    && ocrView.getState().ocr.presetsSaved === true
-    && ocrView.getState().ocr.presetsSaveError === ""
-    && ocrView.getState().ocr_preprocess_presets.length === 2
-    && ocrView.getState().ocr_preprocess_presets[1].name === "低对比灰字（服务端权威）"
-  ) {
-    pass("saveOcrPresets 成功后仅以服务端权威配置刷新 ocr_preprocess_presets 并置 presetsSaved=true");
-  } else {
-    fail("saveOcrPresets 成功回读刷新异常：" + JSON.stringify({ ocr: ocrView.getState().ocr, presets: ocrView.getState().ocr_preprocess_presets }));
-  }
-
-  /* 3e. destroy() 清理挂起预览防抖定时器，防止销毁后误发请求 */
-  const pBeforeDestroy = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgB, params: draftParamsObj, immediate: true });
-  previewDeferreds[previewDeferreds.length - 1].resolve(jsonRes(200, { ok: true, media_type: "image/png", image_base64: "T0s=", image_width: 4, image_height: 4, preview_width: 4, preview_height: 4, otsu_threshold: null }));
-  await pBeforeDestroy;
-  const callsBeforeDestroy = previewDeferreds.length;
-  const pDebDestroy = ocrCtl.hooks.onRequestPreprocessPreview({ file: imgB, params: draftParamsObj, immediate: false });
-  ocrCtl.destroy();
-  const pendingRightAfterDestroy = ocrCtl._debug.previewDebouncePending();
-  ocrFlushTimers();
-  for (let pi = callsBeforeDestroy; pi < previewDeferreds.length; pi += 1) {
-    previewDeferreds[pi].resolve(jsonRes(200, { ok: true, media_type: "image/png", image_base64: "TEFURQ==", image_width: 4, image_height: 4, preview_width: 4, preview_height: 4, otsu_threshold: null }));
-  }
-  await pDebDestroy;
-  if (pendingRightAfterDestroy === false && ocrCtl._debug.previewDebouncePending() === false && previewDeferreds.length === callsBeforeDestroy) {
-    pass("home-controller.destroy() 同步清理 ocrActions 防抖定时器，销毁后零误发请求");
-  } else {
-    fail("destroy() 未清理 ocrActions 预览防抖定时器：" + JSON.stringify({ pendingRightAfterDestroy, before: callsBeforeDestroy, after: previewDeferreds.length }));
+    fail("清爽图译 submitImage / clearOcr 行为异常：" + JSON.stringify({ res: cleanOcrRes, afterClear: cleanOcrView.getState().ocr }));
   }
 }
 
 function runAsgi() {
-  const python = path.join(repo, ".venv/bin/python");
-  if (!fs.existsSync(python)) {
-    fail("未找到项目 .venv/bin/python，隔离 ASGI 集成无法运行");
+  const python = [
+    process.env.OVI_TEST_PYTHON,
+    path.join(repo, ".venv/bin/python"),
+    path.join(repo, ".pp/tmp/l1/venv-test/bin/python")
+  ].find(function (p) { return p && fs.existsSync(p); });
+  if (!python) {
+    fail("未找到项目 .venv/bin/python 或隔离 .pp/tmp/l1/venv-test/bin/python，隔离 ASGI 集成无法运行");
     return Promise.resolve();
   }
   const tmp = path.join(logDir, "business");
@@ -4215,12 +4166,12 @@ function runAsgi() {
       const client = Bmod.window.V3Business.createHttp({ catalog: catalog, context: context, fetch: fetch, origin: origin });
       Promise.resolve().then(async function () {
         const check = await client.call("setup_check_api_setup_check_get");
-        if (!check || check.ok !== true || !check.asr || !check.ollama) throw new Error("setup_check 未返回真实 SetupCheckResponse");
+        if (!check || check.ok !== true || !check.asr || !check.ollama || !check.nmt) throw new Error("setup_check 未返回真实 SetupCheckResponse（含 nmt）");
         if (check.asr.status === "ready") throw new Error("沙箱默认不应把识别标为已就绪");
         if (!Array.isArray(check.capabilities)) throw new Error("setup_check 缺少 capabilities");
         const idleSteps = (check.install_all && check.install_all.steps || []).map(function (x) { return x.kind + ":" + x.state; }).join(",");
-        if (!check.install_all || check.install_all.state !== "idle" || idleSteps !== "ollama_install:pending,wait_ollama:pending,ollama_pull:pending,asr_runtime_install:pending,asr_download:pending") {
-          throw new Error("setup_check.install_all 未从空闲五步开始：" + JSON.stringify(check.install_all));
+        if (!check.install_all || check.install_all.state !== "idle" || idleSteps !== "nmt_download:pending,ollama_install:pending,wait_ollama:pending,ollama_pull:pending,asr_runtime_install:pending,asr_download:pending") {
+          throw new Error("setup_check.install_all 未从空闲六步开始：" + JSON.stringify(check.install_all));
         }
         const snapRes = await fetch(origin + "/openapi.snapshot.json");
         if (!snapRes.ok) throw new Error("页面快照 /openapi.snapshot.json HTTP " + snapRes.status);
@@ -4245,9 +4196,15 @@ function runAsgi() {
           }
         }
         if (htmlByPage["/"] !== htmlByPage["/setup"]) {
-          throw new Error("GET / 与 GET /setup 应返回完全一致的 index.html");
+          throw new Error("GET / 与 GET /setup 应返回完全一致的直出主题 index.html");
         }
-        for (const reqScript of ["js/confirm.js", "js/ocr-presets.js", "js/ocr-panel.js", "js/logs-panel.js", "js/about-panel.js", "js/business/logs-actions.js", "js/business/ocr-actions.js"]) {
+        if (htmlByPage["/"].indexOf('data-theme-pref="') < 0 || htmlByPage["/"].indexOf('id="v3-initial-bg"') < 0) {
+          throw new Error("GET / 未服务端直出 data-theme-pref 与 #v3-initial-bg 零闪白样式");
+        }
+        if (htmlByPage["/voice"].indexOf('data-theme-pref=') >= 0 || htmlByPage["/voice"].indexOf('id="v3-initial-bg"') >= 0) {
+          throw new Error("GET /voice 局域网页不应注入桌面私有主题属性");
+        }
+        for (const reqScript of ["js/confirm.js", "js/ocr-panel.js", "js/logs-panel.js", "js/about-panel.js", "js/business/logs-actions.js"]) {
           if (htmlByPage["/"].indexOf(reqScript) < 0) {
             throw new Error("GET / index.html 缺少脚本 " + reqScript);
           }
@@ -4256,8 +4213,6 @@ function runAsgi() {
         if (!jsRes.ok) throw new Error("/js 资源 HTTP " + jsRes.status);
         const logsActRes = await fetch(origin + "/js/business/logs-actions.js");
         if (!logsActRes.ok) throw new Error("/js/business/logs-actions.js HTTP " + logsActRes.status);
-        const ocrActRes = await fetch(origin + "/js/business/ocr-actions.js");
-        if (!ocrActRes.ok) throw new Error("/js/business/ocr-actions.js HTTP " + ocrActRes.status);
         const cssRes = await fetch(origin + "/css/theme.css");
         if (!cssRes.ok) throw new Error("/css 资源 HTTP " + cssRes.status);
         const cssCc = String(cssRes.headers.get("cache-control") || "").toLowerCase();
@@ -4293,6 +4248,7 @@ function runAsgi() {
         const setupView = fakeView(Bmod.window.V3.defaults.homeState());
         setupCtl.bind(setupView);
         await setupCtl.start();
+        await setupCtl._debug.whenBackgroundIdle();
         if (setupView.getState().log_max_lines !== 2000 || setupView.getState().logs.phase !== "idle" || setupView.getState().about.phase !== "idle") {
           throw new Error("隔离 ASGI start() 后 log_max_lines 或 logs/about 懒加载初始态异常：" + JSON.stringify({
             cap: setupView.getState().log_max_lines,
@@ -4304,20 +4260,28 @@ function runAsgi() {
         if (setupView.getState().connection !== "connected" || comps.map(function (c) { return c.name + ":" + c.state; }).join(",") !== "ollama:running,asr:stopped,server:running") {
           throw new Error("设置页未读到上报的组件状态：" + JSON.stringify(comps));
         }
+        /* 先单独验证独立 NMT 下载接口与轮询至 ready */
+        await setupCtl.hooks.onDownloadNmt();
+        const nmtReadyAsgi = await waitFor(function () {
+          const n = setupView.getState().nmt;
+          return n && n.status === "ready" && n.modelsPresent === true && setupCtl._debug.polling() === false;
+        }, 4000);
+        if (!nmtReadyAsgi) throw new Error("隔离 ASGI 独立 onDownloadNmt 未轮询到 ready：" + JSON.stringify(setupView.getState().nmt));
+
         await setupCtl.hooks.onInstallAll();
         const installed = await waitFor(function () {
           const ia = setupView.getState().installAll;
           return ia && ia.state === "done" && setupCtl._debug.polling() === false;
         }, 8000);
         const firstRun = ((setupView.getState().installAll || {}).steps || []).map(function (x) { return x.state; }).join(",");
-        if (!installed || firstRun !== "done,done,done,done,done") throw new Error("一键装齐未经真实顺序任务完成：" + JSON.stringify(setupView.getState().installAll));
+        if (!installed || firstRun !== "skipped,done,done,done,done,done") throw new Error("一键装齐未经真实六步顺序任务完成（首步已由独立下载跳过）：" + JSON.stringify(setupView.getState().installAll));
         await setupCtl.hooks.onInstallAll();
         const rerun = await waitFor(function () {
           const ia = setupView.getState().installAll;
-          return ia.state === "done" && ia.steps[0].state === "skipped" && setupCtl._debug.polling() === false;
+          return ia.state === "done" && ia.steps[1].state === "skipped" && setupCtl._debug.polling() === false;
         }, 8000);
         const secondRun = setupView.getState().installAll.steps.map(function (x) { return x.state; }).join(",");
-        if (!rerun || secondRun !== "skipped,done,skipped,skipped,skipped") throw new Error("再次装齐应按事实跳过已具备的步：" + secondRun);
+        if (!rerun || secondRun !== "skipped,skipped,done,skipped,skipped,skipped") throw new Error("再次装齐应按事实跳过已具备的步：" + secondRun);
         await setupCtl.hooks.onRetryComponent("asr");
         if (!/已请求重试/.test(setupView.getState().statusNotice || "")) throw new Error("组件重试未被服务端接受：" + setupView.getState().statusNotice);
         await setupCtl.hooks.onRetryComponent("nope");
@@ -4396,130 +4360,18 @@ function runAsgi() {
         }
         await setupCtl.hooks.onSubmitImage({ file: asgiImg, mode: "raw", panel: "ocr" });
         const asgiImgRaw = setupView.getState().ocr;
-        if (asgiImgRaw.phase !== "result" || asgiImgRaw.mode !== "raw" || asgiImgRaw.ocr_text !== "Hello ASGI OCR" || asgiImgRaw.text !== "" || asgiImgRaw.source_lang !== null || !asgiImgRaw.ocr_meta || asgiImgRaw.ocr_meta.run_mode !== "original") {
+        if (asgiImgRaw.phase !== "result" || asgiImgRaw.mode !== "raw" || asgiImgRaw.ocr_text !== "Hello ASGI OCR" || asgiImgRaw.text !== "" || asgiImgRaw.source_lang !== null) {
           throw new Error("隔离 ASGI 纯 OCR 契约异常：" + JSON.stringify(asgiImgRaw));
         }
-        /* 真 HTTP 往返验证 OCR 预处理预设与预览闭环：starterTemplates / POST /api/v1/ocr/preview / 保存 3 预设 / 第 4 条 400 拦截 / 草稿试识别与预设链路 */
-        const asgiStarters = setupView.getState().ocrStarterTemplates;
-        if (
-          !Array.isArray(setupView.getState().ocr_preprocess_presets)
-          || setupView.getState().ocr_preprocess_presets.length !== 0
-          || !Array.isArray(asgiStarters)
-          || asgiStarters.map(function (t) { return t.key; }).join(",") !== "dark_invert,low_contrast,strong_binary"
-        ) {
-          throw new Error("隔离 ASGI 初始 OCR 预设或起步模板未映射：" + JSON.stringify({
-            presets: setupView.getState().ocr_preprocess_presets,
-            starters: asgiStarters
-          }));
-        }
-        const demoCtx = { window: {} };
-        vm.createContext(demoCtx);
-        vm.runInContext(fs.readFileSync(path.join(__dirname, "fixtures/demo-state.js"), "utf8"), demoCtx, { filename: "demo-state.js" });
-        const pngB64 = demoCtx.window.V3Fixtures.SAMPLE_PNG_DATA_URL.split(",")[1];
-        const realPngBlob = new Blob([Buffer.from(pngB64, "base64")], { type: "image/png" });
-        await setupCtl.hooks.onRequestPreprocessPreview({
-          file: realPngBlob,
-          params: { invert: true, contrast: 1.8, brightness: 1.0, sharpen: 0.5, binarize_mode: "otsu", threshold: 128 },
-          immediate: true
-        });
-        const asgiPreview = setupView.getState().ocr;
-        if (
-          asgiPreview.previewPhase !== "ready"
-          || String(asgiPreview.processedPreviewUrl || "").indexOf("data:image/png;base64,") !== 0
-          || asgiPreview.imageWidth !== 4
-          || asgiPreview.imageHeight !== 4
-          || !(asgiPreview.previewWidth > 0 && asgiPreview.previewHeight > 0)
-          || typeof asgiPreview.otsuThreshold !== "number"
-        ) {
-          throw new Error("隔离 ASGI POST /api/v1/ocr/preview 响应映射异常：" + JSON.stringify({
-            phase: asgiPreview.previewPhase,
-            urlPrefix: String(asgiPreview.processedPreviewUrl || "").slice(0, 32),
-            w: asgiPreview.imageWidth,
-            h: asgiPreview.imageHeight,
-            pw: asgiPreview.previewWidth,
-            ph: asgiPreview.previewHeight,
-            otsu: asgiPreview.otsuThreshold,
-            err: asgiPreview.previewError
-          }));
-        }
-        const threePresets = [
-          { id: "asgi-p1", name: "深底反色终端", enabled: true, invert: true, contrast: 1.65, brightness: 1.05, sharpen: 0.8, binarize_mode: "off", threshold: 128 },
-          { id: "asgi-p2", name: "低对比灰字增强", enabled: true, invert: false, contrast: 2.3, brightness: 1.15, sharpen: 1.6, binarize_mode: "off", threshold: 128 },
-          { id: "asgi-p3", name: "强黑白字幕二值化", enabled: true, invert: false, contrast: 1.8, brightness: 1.0, sharpen: 1.0, binarize_mode: "otsu", threshold: 128 }
-        ];
-        await setupCtl.hooks.onSaveOcrPresets({ presets: threePresets, action: "create", targetId: "asgi-p3" });
-        const cfgAfter3Presets = await client.call("get_config_api_v1_config_get");
-        if (
-          setupView.getState().ocr.savingPresets !== false
-          || setupView.getState().ocr.presetsSaved !== true
-          || setupView.getState().ocr.presetsSaveError !== ""
-          || setupView.getState().ocr_preprocess_presets.length !== 3
-          || !Array.isArray(cfgAfter3Presets.ocr_preprocess_presets)
-          || cfgAfter3Presets.ocr_preprocess_presets.length !== 3
-        ) {
-          throw new Error("隔离 ASGI 保存 3 条启用预设未持久化回读：" + JSON.stringify({
-            ocr: setupView.getState().ocr,
-            statePresets: setupView.getState().ocr_preprocess_presets,
-            cfgPresets: cfgAfter3Presets.ocr_preprocess_presets
-          }));
-        }
-        /* 第 4 条启用预设必须被真实后端 400 拒绝，且前端非乐观保留原 3 条并呈现具体中文报错 */
-        await setupCtl.hooks.onSaveOcrPresets({
-          presets: threePresets.concat([
-            { id: "asgi-p4", name: "违规第四条", enabled: true, invert: false, contrast: 1.2, brightness: 1.0, sharpen: 0.0, binarize_mode: "off", threshold: 128 }
-          ]),
-          action: "create",
-          targetId: "asgi-p4"
-        });
-        if (
-          setupView.getState().ocr.savingPresets !== false
-          || setupView.getState().ocr.presetsSaved !== false
-          || String(setupView.getState().ocr.presetsSaveError || "").indexOf("3") < 0
-          || setupView.getState().ocr_preprocess_presets.length !== 3
-        ) {
-          throw new Error("隔离 ASGI 第 4 条启用预设 400 拦截或非乐观保留异常：" + JSON.stringify({
-            ocr: setupView.getState().ocr,
-            presetsLen: setupView.getState().ocr_preprocess_presets.length
-          }));
-        }
-        /* 草稿试识别（preprocess_params）与已启用预设链路识别（无 preprocess_params） */
-        await setupCtl.hooks.onSubmitImage({
-          file: asgiImg,
-          mode: "raw",
-          panel: "ocr",
-          preprocess_params: { invert: true, contrast: 1.9, brightness: 1.0, sharpen: 0.5, binarize_mode: "off", threshold: 128 }
-        });
-        const asgiDraftOcr = setupView.getState().ocr;
-        if (
-          asgiDraftOcr.phase !== "result"
-          || asgiDraftOcr.lastRunKind !== "draft"
-          || !asgiDraftOcr.ocr_meta
-          || asgiDraftOcr.ocr_meta.run_mode !== "draft_params"
-        ) {
-          throw new Error("隔离 ASGI 草稿试识别 ocr_meta 异常：" + JSON.stringify(asgiDraftOcr));
-        }
         await setupCtl.hooks.onSubmitImage({ file: asgiImg, mode: "translate", lang_pair: "zh-en", panel: "ocr" });
-        const asgiChainOcr = setupView.getState().ocr;
-        if (
-          asgiChainOcr.phase !== "result"
-          || asgiChainOcr.lastRunKind !== "chain"
-          || asgiChainOcr.text !== "[en->zh]Hello ASGI OCR"
-          || !asgiChainOcr.ocr_meta
-          || asgiChainOcr.ocr_meta.run_mode !== "preset_chain"
-          || asgiChainOcr.ocr_meta.matched_rank !== 1
-          || !Array.isArray(asgiChainOcr.ocr_meta.attempts)
-          || asgiChainOcr.ocr_meta.attempts[0].label !== "深底反色终端"
-        ) {
-          throw new Error("隔离 ASGI 启用预设链路 ocr_meta 异常：" + JSON.stringify(asgiChainOcr));
+        const asgiOcrTr = setupView.getState().ocr;
+        if (asgiOcrTr.phase !== "result" || asgiOcrTr.mode !== "translate" || asgiOcrTr.ocr_text !== "Hello ASGI OCR" || asgiOcrTr.text !== "[en->zh]Hello ASGI OCR" || typeof asgiOcrTr.elapsedMs !== "number") {
+          throw new Error("隔离 ASGI 图译面板 OCR+NMT 契约异常：" + JSON.stringify(asgiOcrTr));
         }
-        await setupCtl.hooks.onSaveOcrPresets({ presets: [], action: "delete", targetId: "asgi-p1" });
-        if (setupView.getState().ocr_preprocess_presets.length !== 0) {
-          throw new Error("隔离 ASGI 清空预设未回读为空列表");
-        }
-        /* 真 HTTP 往返验证主题持久化与麦克风选择契约：/api/v1/audio-inputs + ui_theme / audio_input_device */
+        /* 真 HTTP 往返验证主题三态持久化与麦克风选择契约：/api/v1/audio-inputs + ui_theme(system|light|dark) / audio_input_device */
         const initAsgiState = setupView.getState();
         if (
-          initAsgiState.theme !== "light"
+          initAsgiState.themePref !== "system"
           || initAsgiState.audio_input_device !== ""
           || !initAsgiState.audioInputs
           || initAsgiState.audioInputs.defaultDevice !== "Sandbox USB Mic"
@@ -4528,6 +4380,7 @@ function runAsgi() {
           || initAsgiState.audioInputError !== ""
         ) {
           throw new Error("隔离 ASGI 初始主题或音频输入列表未对齐：" + JSON.stringify({
+            themePref: initAsgiState.themePref,
             theme: initAsgiState.theme,
             dev: initAsgiState.audio_input_device,
             inputs: initAsgiState.audioInputs,
@@ -4536,13 +4389,18 @@ function runAsgi() {
         }
         await setupCtl.hooks.onToggleTheme({ theme: "dark" });
         const cfgAfterDark = await client.call("get_config_api_v1_config_get");
-        if (setupView.getState().theme !== "dark" || cfgAfterDark.ui_theme !== "dark") {
-          throw new Error("隔离 ASGI 切换暗色未持久化：" + JSON.stringify({ state: setupView.getState().theme, cfg: cfgAfterDark.ui_theme }));
+        if (setupView.getState().theme !== "dark" || setupView.getState().themePref !== "dark" || cfgAfterDark.ui_theme !== "dark") {
+          throw new Error("隔离 ASGI 切换暗色未持久化：" + JSON.stringify({ state: setupView.getState().theme, pref: setupView.getState().themePref, cfg: cfgAfterDark.ui_theme }));
         }
         await setupCtl.hooks.onToggleTheme({ theme: "light" });
         const cfgAfterLight = await client.call("get_config_api_v1_config_get");
-        if (setupView.getState().theme !== "light" || cfgAfterLight.ui_theme !== "light") {
-          throw new Error("隔离 ASGI 切回亮色未持久化：" + JSON.stringify({ state: setupView.getState().theme, cfg: cfgAfterLight.ui_theme }));
+        if (setupView.getState().theme !== "light" || setupView.getState().themePref !== "light" || cfgAfterLight.ui_theme !== "light") {
+          throw new Error("隔离 ASGI 切回亮色未持久化：" + JSON.stringify({ state: setupView.getState().theme, pref: setupView.getState().themePref, cfg: cfgAfterLight.ui_theme }));
+        }
+        await setupCtl.hooks.onToggleTheme({ theme: "system" });
+        const cfgAfterSystem = await client.call("get_config_api_v1_config_get");
+        if (setupView.getState().themePref !== "system" || cfgAfterSystem.ui_theme !== "system") {
+          throw new Error("隔离 ASGI 切回跟随系统未持久化：" + JSON.stringify({ pref: setupView.getState().themePref, cfg: cfgAfterSystem.ui_theme }));
         }
         const badThemeRes = await fetch(origin + "/api/v1/config", {
           method: "POST",
@@ -4574,7 +4432,8 @@ function runAsgi() {
         if (
           asgiLogs.phase !== "ready"
           || asgiLogs.activeFile !== "app.log"
-          || asgiSourceNames.length !== 9
+          || asgiSourceNames.length !== 10
+          || asgiSourceNames.indexOf("setup-nmt_download.log") < 0
           || asgiSourceNames.indexOf("setup-asr_download.log") < 0
           || asgiLogs.entries.length !== 3
           || asgiAppJoined.indexOf("ui-business-sandbox-token") >= 0

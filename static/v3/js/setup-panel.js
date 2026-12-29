@@ -39,6 +39,10 @@
     return !!(ollama && ollama.modelStatus === "ready" && ollama.running === true);
   }
 
+  function nmtReady(nmt) {
+    return !!(nmt && nmt.status === "ready" && nmt.modelsPresent !== false);
+  }
+
   function isConnected(state) {
     return state.connection === "connected";
   }
@@ -64,20 +68,24 @@
     }
     var asr = state.asr || {};
     var ollama = state.ollama || {};
+    var nmt = state.nmt || {};
     if (
       asr.status === "failed" ||
       ollama.modelStatus === "failed" ||
+      nmt.status === "failed" ||
       ollama.installed === false ||
       ollama.running === false ||
       asr.status === "missing" ||
       ollama.modelStatus === "missing" ||
+      nmt.status === "missing" ||
       asr.status === "downloading" ||
       ollama.modelStatus === "downloading" ||
+      nmt.status === "downloading" ||
       (asr.status === "ready" && asr.sidecarRunning !== true)
     ) {
       return { tone: "warn", text: "有事项需要处理，完成前部分功能不可用" };
     }
-    if (modelReady(asr) && ollamaReady(ollama)) {
+    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) {
       var voice = state.hotkey_voice;
       var shot = state.hotkey_screenshot;
       var ocr = state.hotkey_ocr;
@@ -102,10 +110,12 @@
     if (state.connection === "disconnected" || state.connection === "loading") return "";
     var asr = state.asr || {};
     var ollama = state.ollama || {};
-    if (modelReady(asr) && ollamaReady(ollama)) return "ok";
+    var nmt = state.nmt || {};
+    if (modelReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) return "ok";
     if (
       asr.status === "failed" ||
       ollama.modelStatus === "failed" ||
+      nmt.status === "failed" ||
       ollama.installed === false ||
       ollama.running === false ||
       (asr.status === "ready" && asr.sidecarRunning !== true)
@@ -115,8 +125,10 @@
     if (
       asr.status === "missing" ||
       ollama.modelStatus === "missing" ||
+      nmt.status === "missing" ||
       asr.status === "downloading" ||
-      ollama.modelStatus === "downloading"
+      ollama.modelStatus === "downloading" ||
+      nmt.status === "downloading"
     ) {
       return "warn";
     }
@@ -636,7 +648,7 @@
                 V3.dom.el("div", { className: "row-title", text: "翻译语言对" }),
                 V3.dom.el("div", {
                   className: "row-sub",
-                  text: "工作台文本翻译与截屏翻译（Ctrl+Alt+X）共用。后端按中英文字符占比自动判定源语言与译文方向，本地 " + V3.labels.FIXED_MODELS.ollama + " 离线运行。"
+                  text: "工作台文本翻译由本地 " + V3.labels.FIXED_MODELS.ollama + " 精翻；截屏翻译（Ctrl+Alt+X）与「截屏与图译」由常驻 RapidOCR + 本地 " + V3.labels.FIXED_MODELS.nmt + " 纯离线极速承接，两者解耦独立。"
                 })
               ]),
               select

@@ -2,8 +2,8 @@
 """临时起一个隔离的 v3 ASGI 沙箱，监听 127.0.0.1 随机端口（避开 _v3.isolated.FORBIDDEN_PORTS：live 三端口与 Ollama 官方端口）。不改服务源码。
 
 ready / meta 只在 uvicorn 确认已监听之后写入，避免调用方在端口尚未 accept 时就开始 fetch。
-注入测试用 setup/lan 替身（一键装齐用真实顺序任务，只替换安装 worker），不探测本机真实环境、不启动官方软件、不安装 qrcode。
-挂载 static/v3，使 /setup /voice /openapi.snapshot.json 走真实新路由。
+注入测试用 setup/lan 替身（一键装齐用真实 6 步顺序任务，只替换安装 worker），不探测本机真实环境、不启动官方软件、不安装 qrcode。
+挂载 static/v3，使 / /setup /voice /openapi.snapshot.json 走真实新路由。
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from _contracts import (  # noqa: E402  仓库根目录需先加入 sys.path
     InstallAllState,
     InstallStepKind,
     LogicError,
+    NmtSetupStatus,
     OllamaSetupStatus,
     SetupCheckResponse,
     SetupComponentState,
@@ -111,7 +112,7 @@ class SandboxTasks:
 
 
 class SandboxSetup:
-    """设置替身：真实一键装齐顺序任务（InstallSequence）+ 真实组件登记表，只替换安装 worker 与本机探测。"""
+    """设置替身：真实一键装齐 6 步顺序任务（InstallSequence）+ 真实组件登记表，只替换安装 worker 与本机探测。"""
 
     def __init__(self, components: ComponentRegistry, state_file: Path, *, events=None) -> None:
         self.tasks = SandboxTasks()
@@ -120,6 +121,7 @@ class SandboxSetup:
         self.sequence = InstallSequence(
             tasks=self.tasks,
             facts=SequenceFacts(
+                nmt_models_complete=lambda: done(SetupTaskKind.nmt_download),
                 ollama_installed=lambda: done(SetupTaskKind.ollama_install),
                 ollama_has_model=lambda: done(SetupTaskKind.ollama_pull),
                 asr_runtime_installed=lambda: done(SetupTaskKind.asr_runtime_install),
@@ -145,6 +147,46 @@ class SandboxSetup:
         status = self._components.get(name)
         return status is not None and status.state == ComponentState.running
 
+    def _nmt_status(self) -> NmtSetupStatus:
+        task = self.tasks.latest(SetupTaskKind.nmt_download)
+        if task is not None and task.state == SetupTaskState.running:
+            task = self.tasks.get(task.task_id)
+        if task is not None and task.state == SetupTaskState.running:
+            return NmtSetupStatus(
+                status=SetupComponentState.downloading,
+                models_present=False,
+                missing_pairs=["en_zh", "zh_en"],
+                size_label=None,
+                progress=task.progress,
+                message=task.message or "下载中",
+            )
+        if task is not None and task.state == SetupTaskState.failed:
+            return NmtSetupStatus(
+                status=SetupComponentState.failed,
+                models_present=False,
+                missing_pairs=["en_zh", "zh_en"],
+                size_label=None,
+                progress=task.progress,
+                message=task.message or "下载失败",
+            )
+        if self.tasks.succeeded(SetupTaskKind.nmt_download):
+            return NmtSetupStatus(
+                status=SetupComponentState.ready,
+                models_present=True,
+                missing_pairs=[],
+                size_label="162 MB",
+                progress=None,
+                message="沙箱本地 NMT 已就绪",
+            )
+        return NmtSetupStatus(
+            status=SetupComponentState.missing,
+            models_present=False,
+            missing_pairs=["en_zh", "zh_en"],
+            size_label=None,
+            progress=None,
+            message="沙箱探测：NMT 尚未下载",
+        )
+
     def check(self) -> SetupCheckResponse:
         done = self.tasks.succeeded
         weights = done(SetupTaskKind.asr_download)
@@ -152,6 +194,7 @@ class SandboxSetup:
         ollama_installed = done(SetupTaskKind.ollama_install)
         return SetupCheckResponse(
             session_type="sandbox",
+            nmt=self._nmt_status(),
             asr=AsrSetupStatus(
                 model_name="Qwen/Qwen3-ASR-1.7B",
                 status=SetupComponentState.ready if weights else SetupComponentState.missing,
@@ -168,7 +211,8 @@ class SandboxSetup:
                 message="沙箱模型已就绪" if has_model else "沙箱探测：未接生产设备",
             ),
             capabilities=[
-                {"id": "clipboard", "label": "剪贴板", "available": False, "required": True, "detail": "沙箱未提供剪贴板"}
+                {"id": "ocr_engine", "label": "本地 OCR 引擎 (RapidOCR)", "available": True, "required": True, "detail": "沙箱 RapidOCR 就绪"},
+                {"id": "clipboard", "label": "剪贴板", "available": False, "required": True, "detail": "沙箱未提供剪贴板"},
             ],
             components=self._components.snapshot(),
             install_all=self.sequence.status(),
@@ -209,14 +253,10 @@ def main() -> int:
     sandbox_root.mkdir(parents=True, exist_ok=True)
 
     from _contracts import (
-        OcrAttemptSummary,
-        OcrRunMeta,
-        OcrRunMode,
         SttResponse,
         TranslateRequest,
         TranslateResponse,
     )
-    from _ocr_layout import OcrTextResult
     from _translate import resolve_translation_direction
     from _v3.runtime import build_sandbox_runtime
     from _v3_app import create_app
@@ -245,14 +285,7 @@ def main() -> int:
             chunks=1,
         )
 
-    def ocr(
-        image_bytes: bytes,
-        *,
-        lang: str | None = None,
-        presets=(),
-        preprocess_params=None,
-    ) -> OcrTextResult:
-        del lang
+    def ocr(image_bytes: bytes) -> str:
         text = "Sandbox OCR text"
         if image_bytes and not image_bytes.startswith(b"\x89PNG"):
             try:
@@ -261,77 +294,7 @@ def main() -> int:
                     text = decoded
             except UnicodeDecodeError:
                 pass
-        valid_chars = sum(1 for ch in text if ch.isalnum())
-        if preprocess_params is not None:
-            meta = OcrRunMeta(
-                run_mode=OcrRunMode.draft_params,
-                matched_preset_id=None,
-                matched_preset_name="当前调参草稿",
-                matched_rank=None,
-                confidence=92,
-                elapsed_ms=8,
-                early_stopped=False,
-                fallback_to_original=False,
-                attempts=[
-                    OcrAttemptSummary(
-                        preset_id=None,
-                        label="当前调参草稿",
-                        rank=None,
-                        confidence=92,
-                        score=92.0,
-                        valid_chars=valid_chars,
-                        accepted=True,
-                    )
-                ],
-            )
-        else:
-            enabled = [preset for preset in (presets or ()) if preset.enabled]
-            if enabled:
-                first = enabled[0]
-                meta = OcrRunMeta(
-                    run_mode=OcrRunMode.preset_chain,
-                    matched_preset_id=first.id,
-                    matched_preset_name=first.name,
-                    matched_rank=1,
-                    confidence=93,
-                    elapsed_ms=11,
-                    early_stopped=True,
-                    fallback_to_original=False,
-                    attempts=[
-                        OcrAttemptSummary(
-                            preset_id=first.id,
-                            label=first.name,
-                            rank=1,
-                            confidence=93,
-                            score=93.0,
-                            valid_chars=valid_chars,
-                            accepted=True,
-                        )
-                    ],
-                )
-            else:
-                meta = OcrRunMeta(
-                    run_mode=OcrRunMode.original,
-                    matched_preset_id=None,
-                    matched_preset_name="默认原图",
-                    matched_rank=None,
-                    confidence=90,
-                    elapsed_ms=6,
-                    early_stopped=False,
-                    fallback_to_original=False,
-                    attempts=[
-                        OcrAttemptSummary(
-                            preset_id=None,
-                            label="默认原图",
-                            rank=None,
-                            confidence=90,
-                            score=90.0,
-                            valid_chars=valid_chars,
-                            accepted=True,
-                        )
-                    ],
-                )
-        return OcrTextResult(text=text, meta=meta)
+        return text
 
     def list_audio_inputs() -> AudioInputListResponse:
         err = os.environ.get("OVI_SANDBOX_AUDIO_INPUTS_ERROR")
@@ -352,6 +315,7 @@ def main() -> int:
         port=port,
         transcribe=transcribe,
         translate=translate,
+        translate_ocr=translate,
         ocr=ocr,
         list_audio_inputs=list_audio_inputs,
     )

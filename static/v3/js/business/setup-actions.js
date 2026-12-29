@@ -1,4 +1,4 @@
-/* 设置面板业务动作：一键装齐、组件重试、进行中重读设置检查与配置持久化。
+/* 设置面板业务动作：一键装齐、独立截屏 NMT 模型下载、组件重试、进行中重读设置检查与配置持久化。
  * 所有接口经由 OpenAPI catalog 按 operationId 派生，不手写接口路径，不使用 Web Storage。
  * 进度与组件状态只来自 setup/check；前端不推算某步是否完成。
  */
@@ -8,19 +8,23 @@
   var OP = {
     check: "setup_check_api_setup_check_get",
     installAll: "setup_install_all_api_setup_install_all_post",
+    nmtDownload: "setup_nmt_download_api_setup_nmt_download_post",
     componentRetry: "retry_component_api_v1_components__name__retry_post",
     configPost: "post_config_api_v1_config_post"
   };
 
-  /* 一键装齐每秒写一次步骤进度，设置检查每次都实时探测；重读不必比这更密。 */
+  /* 一键装齐与独立下载每秒写一次进度，设置检查每次都实时探测；重读不必比这更密。 */
   var DEFAULT_POLL_MS = 1000;
 
-  /* 进行中 = 一键装齐在跑，或有组件正在启动 / 等待重启；进行中才继续重读。 */
+  /* 进行中 = 一键装齐在跑，或独立 NMT/ASR/Ollama 下载进行中，或有组件正在启动 / 等待重启；进行中才继续重读。 */
   var BUSY_COMPONENT_STATES = ["starting", "backing_off"];
 
   function isBusy(mapped) {
     if (!mapped) return false;
     if (mapped.installAll && mapped.installAll.state === "running") return true;
+    if (mapped.nmt && mapped.nmt.status === "downloading") return true;
+    if (mapped.asr && mapped.asr.status === "downloading") return true;
+    if (mapped.ollama && mapped.ollama.modelStatus === "downloading") return true;
     return (mapped.components || []).some(function (item) {
       return BUSY_COMPONENT_STATES.indexOf(item.state) >= 0;
     });
@@ -111,6 +115,31 @@
       });
     }
 
+    function downloadNmt() {
+      if (isDestroyed()) return Promise.resolve(null);
+      return client.call(OP.nmtDownload).then(function (task) {
+        if (isDestroyed()) return task;
+        var nextStatus = task && task.state === "succeeded"
+          ? "ready"
+          : (task && task.state === "failed" ? "failed" : "downloading");
+        setState({
+          connection: "connected",
+          statusNotice: null,
+          nmt: {
+            status: nextStatus,
+            progress: root.mapProgress(task && task.progress),
+            message: (task && task.message) || ""
+          }
+        });
+        if (nextStatus === "downloading") schedulePoll();
+        else refreshCheck();
+        return task;
+      }, function (err) {
+        if (!isDestroyed()) setState({ statusNotice: formatErr(err), connection: "connected" });
+        return null;
+      });
+    }
+
     function retryComponent(name) {
       if (isDestroyed()) return Promise.resolve(null);
       return client.call(OP.componentRetry, { pathParams: { name: name } }).then(function (accepted) {
@@ -147,6 +176,7 @@
         root.applyConfig(next, config);
         if (!isThemeWrite && inFlightThemeWrites > 0) {
           delete next.theme;
+          delete next.themePref;
         }
         if (next.translate_lang_pair) {
           next.translate = Object.assign({}, next.translate || {}, { lang_pair: next.translate_lang_pair });
@@ -177,6 +207,7 @@
 
     var hooks = {
       onInstallAll: function () { return installAll(); },
+      onDownloadNmt: function () { return downloadNmt(); },
       onRetryComponent: function (name) { return retryComponent(name); },
       onToggleAutostart: function (enabled) {
         return saveConfig({ autostart_enabled: !!enabled }, {});
@@ -240,6 +271,7 @@
 
     return {
       installAll: installAll,
+      downloadNmt: downloadNmt,
       retryComponent: retryComponent,
       maybeResumePoll: maybeResumePoll,
       refreshCheck: refreshCheck,

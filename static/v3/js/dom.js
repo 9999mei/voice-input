@@ -107,12 +107,35 @@
     };
   }
 
+  /* 统一提取拖拽或粘贴事件中的首张图片文件（供 home.js 与 ocr-panel.js 单源共享）。 */
+  function extractImageFile(dataTransfer) {
+    if (!dataTransfer) return null;
+    var items = dataTransfer.items;
+    if (items && items.length) {
+      for (var i = 0; i < items.length; i += 1) {
+        var it = items[i];
+        if (it && it.kind === "file" && String(it.type || "").indexOf("image/") === 0 && typeof it.getAsFile === "function") {
+          var f = it.getAsFile();
+          if (f) return f;
+        }
+      }
+    }
+    var files = dataTransfer.files;
+    if (files && files.length) {
+      for (var j = 0; j < files.length; j += 1) {
+        if (files[j] && String(files[j].type || "").indexOf("image/") === 0) return files[j];
+      }
+    }
+    return null;
+  }
+
   V3.dom = {
     escapeHtml: escapeHtml,
     text: text,
     el: el,
     empty: empty,
     icon: icon,
-    bindDrag: bindDrag
+    bindDrag: bindDrag,
+    extractImageFile: extractImageFile
   };
 })(window.V3 = window.V3 || {});

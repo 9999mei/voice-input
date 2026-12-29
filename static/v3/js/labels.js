@@ -14,7 +14,6 @@
     polish_failed: "润色失败",
     translate_failed: "翻译失败",
     ocr_failed: "文字识别失败",
-    ocr_language_missing: "缺少识别语言包",
     history_io: "历史记录读写失败",
     jobs_io: "任务读写失败",
     delivery_failed: "投递失败",
@@ -67,11 +66,12 @@
     disconnected: "连接已断开"
   };
 
-  /* 一键装齐五步（InstallStepKind，固定顺序）与步状态（InstallStepState）。 */
+  /* 一键装齐六步（InstallStepKind，固定顺序：nmt_download 置首）与步状态（InstallStepState）。 */
   const INSTALL_STEP = {
+    nmt_download: "下载截屏极速翻译模型",
     ollama_install: "安装 Ollama 程序",
     wait_ollama: "等待 Ollama 运行",
-    ollama_pull: "下载纠错与翻译模型",
+    ollama_pull: "下载纠错与精翻模型",
     asr_runtime_install: "安装语音识别运行环境",
     asr_download: "下载语音识别模型"
   };
@@ -86,9 +86,9 @@
 
   /* 看护层组件（ComponentName）与组件状态（ComponentState）。 */
   const COMPONENT = {
-    ollama: "Ollama 纠错/翻译服务",
+    ollama: "Ollama 纠错/精翻服务",
     asr: "语音识别服务",
-    server: "本地服务"
+    server: "本地核心服务"
   };
 
   const COMPONENT_STATE = {
@@ -108,6 +108,19 @@
     { id: "sys", label: "系统检测" }
   ];
 
+  /* 外观主题三态配置项（UiTheme：system | light | dark）。 */
+  const UI_THEME_OPTIONS = [
+    { value: "system", label: "跟随", fullLabel: "跟随系统", icon: "monitor" },
+    { value: "light", label: "浅色", fullLabel: "浅色", icon: "sun" },
+    { value: "dark", label: "深色", fullLabel: "深色", icon: "moon" }
+  ];
+
+  const UI_THEME_LABEL = {
+    system: "跟随系统",
+    light: "浅色",
+    dark: "深色"
+  };
+
   /* 翻译语言对字典与语种简称（先支持中⇄英，结构预留扩展其他语言对）。 */
   const LANG_PAIR_OPTIONS = [
     { value: "zh-en", label: "中 ⇄ 英" }
@@ -123,6 +136,8 @@
   };
 
   const FIXED_MODELS = {
+    rapidocr: "RapidOCR · PP-OCRv6",
+    nmt: "CTranslate2 中⇄英 NMT",
     asr: "Qwen3-ASR-1.7B",
     ollama: "qwen3.5:4b"
   };
@@ -137,7 +152,7 @@
 
   const HOME_NAVS = [
     { id: "translate", label: "翻译框 · 主页" },
-    { id: "ocr", label: "图片 OCR 识别" },
+    { id: "ocr", label: "截屏与图译" },
     { id: "history", label: "语音与翻译历史" },
     { id: "lan", label: "手机扫码语音" },
     { id: "setup", label: "模型与热键设置" },
@@ -162,27 +177,6 @@
     linux: "Linux",
     windows: "Windows",
     macos: "macOS"
-  };
-
-  /* OCR 预处理预设契约枚举展示标签（起步模板参数仅从后端 state.ocrStarterTemplates 注入，此处严禁复制）。 */
-  const OCR_PREPROCESS_MAX_ENABLED = 3;
-
-  const OCR_BINARIZE_MODE = {
-    off: "关闭",
-    otsu: "自动 (Otsu)",
-    manual: "手动"
-  };
-
-  const OCR_BINARIZE_SHORT = {
-    off: "关闭",
-    otsu: "自动",
-    manual: "手动"
-  };
-
-  const OCR_RUN_MODE = {
-    original: "原图直识",
-    preset_chain: "启用预设链路",
-    draft_params: "当前调参试识别"
   };
 
   function labelOf(map, value, fallback) {
@@ -248,6 +242,10 @@
     return labelOf(PRODUCT_EVENT, value, "");
   }
 
+  function uiTheme(value) {
+    return labelOf(UI_THEME_LABEL, value, value ? String(value) : "");
+  }
+
   function langPairLabel(value, options) {
     if (value == null || value === "") return "";
     const list = options && options.length ? options : LANG_PAIR_OPTIONS;
@@ -273,18 +271,6 @@
 
   function hotkeyLabel(name) {
     return labelOf(HOTKEY_LABELS, name, name ? String(name) : "");
-  }
-
-  function ocrBinarizeMode(value) {
-    return labelOf(OCR_BINARIZE_MODE, value, value ? String(value) : "");
-  }
-
-  function ocrBinarizeShort(value) {
-    return labelOf(OCR_BINARIZE_SHORT, value, value ? String(value) : "");
-  }
-
-  function ocrRunMode(value) {
-    return labelOf(OCR_RUN_MODE, value, value ? String(value) : "");
   }
 
   function formatHotkey(value) {
@@ -315,6 +301,8 @@
     COMPONENT: COMPONENT,
     COMPONENT_STATE: COMPONENT_STATE,
     SETUP_TABS: SETUP_TABS,
+    UI_THEME_OPTIONS: UI_THEME_OPTIONS,
+    UI_THEME_LABEL: UI_THEME_LABEL,
     LANG_PAIR_OPTIONS: LANG_PAIR_OPTIONS,
     LANG_PAIR_PARTS: LANG_PAIR_PARTS,
     LANG_SHORT_NAME: LANG_SHORT_NAME,
@@ -325,10 +313,6 @@
     LOG_GROUPS: LOG_GROUPS,
     RUN_MODE: RUN_MODE,
     OS_NAME: OS_NAME,
-    OCR_PREPROCESS_MAX_ENABLED: OCR_PREPROCESS_MAX_ENABLED,
-    OCR_BINARIZE_MODE: OCR_BINARIZE_MODE,
-    OCR_BINARIZE_SHORT: OCR_BINARIZE_SHORT,
-    OCR_RUN_MODE: OCR_RUN_MODE,
     labelOf: labelOf,
     errorCode: errorCode,
     formatError: formatError,
@@ -337,13 +321,11 @@
     polish: polish,
     jobState: jobState,
     productEvent: productEvent,
+    uiTheme: uiTheme,
     langPairLabel: langPairLabel,
     directionLabel: directionLabel,
     polishBadgeClass: polishBadgeClass,
     hotkeyLabel: hotkeyLabel,
-    ocrBinarizeMode: ocrBinarizeMode,
-    ocrBinarizeShort: ocrBinarizeShort,
-    ocrRunMode: ocrRunMode,
     formatHotkey: formatHotkey
   };
 })(window.V3 = window.V3 || {});

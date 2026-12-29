@@ -1,5 +1,5 @@
-/* 把 setup/check、config、history、一键装齐进度、看护组件状态、局域网入口映到设置页状态。
- * 组件就绪只看 asr.status / ollama.model_status 等真实字段，不以 check.ok 冒充全部就绪。
+/* 把 setup/check、config、history、一键装齐六步进度、看护组件状态、局域网入口映到设置页状态。
+ * 组件就绪只看 nmt.status / asr.status / ollama.model_status 等真实字段，不以 check.ok 冒充全部就绪。
  * 进度只展示服务端给出的 percent/字节/stage，不推算假百分比。
  */
 (function (root) {
@@ -18,8 +18,7 @@
     "autostart_enabled",
     "ui_theme",
     "audio_input_device",
-    "log_max_lines",
-    "ocr_preprocess_presets"
+    "log_max_lines"
   ];
 
   function pickLegalConfig(patch) {
@@ -50,29 +49,17 @@
     state.hotkey_repeat = config.hotkey_repeat || "";
     state.hotkey_annotate = config.hotkey_annotate || "";
     state.autostart_enabled = config.autostart_enabled;
-    if (config.ui_theme === "light" || config.ui_theme === "dark") {
-      state.theme = config.ui_theme;
+    if (config.ui_theme === "system" || config.ui_theme === "light" || config.ui_theme === "dark") {
+      state.themePref = config.ui_theme;
+      if (config.ui_theme === "light" || config.ui_theme === "dark") {
+        state.theme = config.ui_theme;
+      }
     }
     if (config.audio_input_device != null) {
       state.audio_input_device = String(config.audio_input_device);
     }
     if (typeof config.log_max_lines === "number" && isFinite(config.log_max_lines)) {
       state.log_max_lines = config.log_max_lines;
-    }
-    if (Array.isArray(config.ocr_preprocess_presets)) {
-      state.ocr_preprocess_presets = config.ocr_preprocess_presets.map(function (item) {
-        return Object.assign({}, item);
-      });
-    }
-    if (Array.isArray(config.ocr_preprocess_starter_templates)) {
-      state.ocrStarterTemplates = config.ocr_preprocess_starter_templates.map(function (tpl) {
-        return {
-          key: tpl.key,
-          label: tpl.label,
-          suggested_name: tpl.suggested_name,
-          params: tpl.params ? Object.assign({}, tpl.params) : null
-        };
-      });
     }
     return state;
   }
@@ -124,6 +111,20 @@
     };
   }
 
+  function mapNmt(nmt) {
+    nmt = nmt || {};
+    var status = nmt.status || null;
+    return {
+      modelName: (typeof V3 !== "undefined" && V3.labels && V3.labels.FIXED_MODELS && V3.labels.FIXED_MODELS.nmt) || "CTranslate2 中⇄英 NMT",
+      status: status,
+      modelsPresent: typeof nmt.models_present === "boolean" ? nmt.models_present : null,
+      missingPairs: Array.isArray(nmt.missing_pairs) ? nmt.missing_pairs.slice() : [],
+      sizeLabel: nmt.size_label != null ? nmt.size_label : null,
+      progress: mapProgress(nmt.progress),
+      message: nmt.message || ""
+    };
+  }
+
   function mapAsr(asr) {
     asr = asr || {};
     var status = asr.status || null;
@@ -154,7 +155,7 @@
     };
   }
 
-  /* InstallAllStatus：五步固定顺序原样保留，进度只做字节换算。 */
+  /* InstallAllStatus：六步固定顺序原样保留（nmt_download 置首），进度只做字节换算。 */
   function mapInstallAll(status) {
     if (!status || typeof status !== "object") return null;
     return {
@@ -221,11 +222,13 @@
   }
 
   function mapReadiness(check) {
+    var nmt = mapNmt(check && check.nmt);
     var asr = mapAsr(check && check.asr);
     var ollama = mapOllama(check && check.ollama);
     var capabilities = mapCapabilities(check && check.capabilities);
     var asrMsg = asr.message || "";
     return {
+      nmt: nmt,
       asr: asr,
       ollama: ollama,
       capabilities: capabilities,
@@ -240,6 +243,7 @@
   function readinessPatch(mapped) {
     return {
       statusNotice: null,
+      nmt: mapped.nmt,
       asr: mapped.asr,
       ollama: mapped.ollama,
       capabilities: mapped.capabilities,
@@ -291,6 +295,7 @@
   root.mapAudioInputs = mapAudioInputs;
   root.formatBytes = formatBytes;
   root.mapProgress = mapProgress;
+  root.mapNmt = mapNmt;
   root.mapAsr = mapAsr;
   root.mapOllama = mapOllama;
   root.mapInstallAll = mapInstallAll;

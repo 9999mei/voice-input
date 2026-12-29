@@ -16,12 +16,12 @@
 
   var PANEL_META = {
     translate: {
-      title: "本地翻译与 OCR 工作台",
-      sub: "手动粘贴文本即译 · Ctrl+V 粘贴截图自动提取文字并翻译 · 本地离线运行"
+      title: "本地翻译与图译工作台",
+      sub: "文本输入走 qwen3.5:4b 精翻 · Ctrl+V 粘贴截图走 RapidOCR + 本地 NMT 极速翻译 · 纯离线运行"
     },
     ocr: {
-      title: "图片 OCR 识别提取",
-      sub: "拖入图片、选择文件或按 Ctrl+V 粘贴截图 · 可调参预览并保存全局预处理预设（同时生效于截屏翻译与纯 OCR）"
+      title: "截屏与图译",
+      sub: "拖入图片、选择文件或按 Ctrl+V 粘贴截图 · 常驻内存 RapidOCR 直识 + 本地轻量 NMT 准秒翻"
     },
     history: {
       title: "语音输入与翻译历史",
@@ -69,6 +69,34 @@
     return !!(ollama && ollama.modelStatus === "ready" && ollama.running === true);
   }
 
+  function nmtReady(nmt) {
+    return !!(nmt && nmt.status === "ready" && nmt.modelsPresent !== false);
+  }
+
+  function findOcrCapability(capabilities) {
+    if (!Array.isArray(capabilities)) return null;
+    for (var i = 0; i < capabilities.length; i += 1) {
+      if (capabilities[i] && capabilities[i].id === "ocr_engine") return capabilities[i];
+    }
+    return null;
+  }
+
+  function normalizeThemePref(value) {
+    if (value === "light" || value === "dark" || value === "system") return value;
+    return "system";
+  }
+
+  function resolveEffectiveTheme(pref, fallback) {
+    if (pref === "light" || pref === "dark") return pref;
+    if (fallback === "light" || fallback === "dark") return fallback;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      try {
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      } catch (err) {}
+    }
+    return "light";
+  }
+
   function sanitizeLanPatch(patch) {
     if (!patch || !Array.isArray(patch.lanEntries)) return patch;
     var copy = Object.assign({}, patch);
@@ -111,16 +139,30 @@
     var hooks = unpacked.hooks;
     var cleanInit = sanitizeLanPatch(unpacked.initialState);
     var baseState = V3.defaults.homeState();
+    var docDataset = (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset)
+      ? document.documentElement.dataset
+      : null;
     if (
       (!cleanInit || !cleanInit.theme) &&
-      typeof document !== "undefined" &&
-      document.documentElement &&
-      document.documentElement.dataset &&
-      (document.documentElement.dataset.theme === "light" || document.documentElement.dataset.theme === "dark")
+      docDataset &&
+      (docDataset.theme === "light" || docDataset.theme === "dark")
     ) {
-      baseState.theme = document.documentElement.dataset.theme;
+      baseState.theme = docDataset.theme;
+    }
+    if (
+      (!cleanInit || !cleanInit.themePref) &&
+      docDataset &&
+      (docDataset.themePref === "system" || docDataset.themePref === "light" || docDataset.themePref === "dark")
+    ) {
+      baseState.themePref = docDataset.themePref;
     }
     var state = V3.defaults.merge(baseState, cleanInit);
+    if (cleanInit && (cleanInit.theme === "light" || cleanInit.theme === "dark") && !cleanInit.themePref) {
+      if (!docDataset || !docDataset.themePref) {
+        state.themePref = cleanInit.theme;
+      }
+    }
+    state.themePref = normalizeThemePref(state.themePref);
     if (cleanInit && cleanInit.panel && !cleanInit.activePanel) {
       state.activePanel = cleanInit.panel;
     }
@@ -141,15 +183,23 @@
 
     var destroyed = false;
 
-    function applyThemeAttr(themeName) {
-      var normalized = themeName === "dark" ? "dark" : "light";
+    function applyThemeAttr(prefValue, effectiveValue) {
+      var pref = normalizeThemePref(prefValue);
+      var eff = resolveEffectiveTheme(pref, effectiveValue);
       if (typeof document !== "undefined" && document.documentElement) {
-        document.documentElement.dataset.theme = normalized;
+        document.documentElement.dataset.theme = eff;
+        document.documentElement.dataset.themePref = pref;
+        var initBgStyle = document.getElementById("v3-initial-bg");
+        if (initBgStyle && initBgStyle.parentNode) {
+          initBgStyle.parentNode.removeChild(initBgStyle);
+        }
       }
-      return normalized;
+      return { pref: pref, theme: eff };
     }
 
-    state.theme = applyThemeAttr(state.theme);
+    var initialThemeApplied = applyThemeAttr(state.themePref, state.theme);
+    state.themePref = initialThemeApplied.pref;
+    state.theme = initialThemeApplied.theme;
     V3.ensureIcons();
     V3.dom.empty(root);
 
@@ -194,19 +244,68 @@
       list[next].focus();
     });
 
-    var themeIconWrap = V3.dom.el("span", { className: "nav-item-label" });
-    var themeBadge = V3.dom.el("span", { className: "badge", text: "浅色" });
-    var themeBtn = V3.dom.el("button", {
-      type: "button",
-      className: "nav-item",
-      dataset: { action: "toggle-theme" },
-      onClick: function () {
-        var next = state.theme === "dark" ? "light" : "dark";
-        state = V3.defaults.merge(state, { theme: applyThemeAttr(next) });
-        renderRail();
-        call(hooks, "onToggleTheme", { theme: next });
-      }
-    }, [themeIconWrap, themeBadge]);
+    /* 方案 A 侧栏紧凑三态主题分段器（跟随 | 浅色 | 深色） */
+    var themeIconWrap = V3.dom.el("span", { className: "theme-seg-label" });
+    var themeStateHint = V3.dom.el("span", {
+      className: "theme-seg-state",
+      dataset: { role: "theme-state-hint" },
+      text: "系统 · 浅色"
+    });
+    var themeSegEl = V3.dom.el("div", {
+      className: "theme-seg",
+      role: "radiogroup",
+      "aria-label": "外观主题选择",
+      dataset: { role: "theme-segmented" }
+    });
+    var themeSegButtons = {};
+    var themeOptions = (V3.labels && V3.labels.UI_THEME_OPTIONS) || [
+      { value: "system", label: "跟随", icon: "monitor" },
+      { value: "light", label: "浅色", icon: "sun" },
+      { value: "dark", label: "深色", icon: "moon" }
+    ];
+    function selectThemePref(nextPref) {
+      var pref = normalizeThemePref(nextPref);
+      var eff = resolveEffectiveTheme(pref, pref === "system" ? null : pref);
+      var applied = applyThemeAttr(pref, eff);
+      state = V3.defaults.merge(state, { themePref: applied.pref, theme: applied.theme });
+      renderRail();
+      call(hooks, "onToggleTheme", { theme: applied.pref, effective: applied.theme });
+    }
+    themeOptions.forEach(function (opt) {
+      var btn = V3.dom.el("button", {
+        type: "button",
+        role: "radio",
+        dataset: { action: "set-theme", themePref: opt.value },
+        "aria-checked": "false",
+        onClick: function () { selectThemePref(opt.value); }
+      }, [
+        V3.dom.icon(opt.icon || "monitor", "ic ic-xs"),
+        document.createTextNode(opt.label)
+      ]);
+      themeSegButtons[opt.value] = btn;
+      themeSegEl.appendChild(btn);
+    });
+    themeSegEl.addEventListener("keydown", function (ev) {
+      var list = Array.prototype.slice.call(themeSegEl.querySelectorAll('button[role="radio"]'));
+      var idx = list.indexOf(document.activeElement);
+      if (idx < 0) return;
+      var next = idx;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = (idx + 1) % list.length;
+      else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = (idx - 1 + list.length) % list.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = list.length - 1;
+      else return;
+      ev.preventDefault();
+      list[next].focus();
+      selectThemePref(list[next].dataset.themePref);
+    });
+    var themeBlockEl = V3.dom.el("div", {
+      className: "theme-seg-block",
+      dataset: { role: "theme-control" }
+    }, [
+      V3.dom.el("div", { className: "theme-seg-head" }, [themeIconWrap, themeStateHint]),
+      themeSegEl
+    ]);
 
     var railStatusList = V3.dom.el("div", { className: "rail-status-list" });
     var railKeysBox = V3.dom.el("div", { className: "rail-keys", "aria-label": "全局快捷键" });
@@ -221,7 +320,7 @@
       ]),
       navListEl,
       V3.dom.el("div", { className: "rail-sep", "aria-hidden": "true" }),
-      themeBtn,
+      themeBlockEl,
       V3.dom.el("div", { className: "rail-foot" }, [railStatusList, railKeysBox])
     ]);
 
@@ -380,7 +479,7 @@
     translateInputBox.addEventListener("drop", function (ev) {
       ev.preventDefault();
       translateInputBox.classList.remove("drag-over");
-      var img = V3.ocrPresets.extractImageFile(ev.dataTransfer);
+      var img = V3.dom.extractImageFile(ev.dataTransfer);
       if (img) submitTranslateImage(img);
     });
 
@@ -427,7 +526,7 @@
 
     var confirmDialog = typeof V3.mountConfirm === "function" ? V3.mountConfirm(root) : null;
 
-    /* ---------- 2. OCR 面板（模板 A 独立纯 UI 模块：预览对照 / 5 参数调校 / 全局预设列表） ---------- */
+    /* ---------- 2. 截屏与图译面板（方案 A 清爽双栏纯 UI 模块） ---------- */
     var ocrPanelEl = V3.dom.el("section", {
       className: "studio-panel",
       hidden: true,
@@ -534,7 +633,7 @@
     /* ---------- 全局粘贴截图监听（按当前面板分发） ---------- */
     function onDocumentPaste(ev) {
       if (!ev || !ev.clipboardData) return;
-      var img = V3.ocrPresets.extractImageFile(ev.clipboardData);
+      var img = V3.dom.extractImageFile(ev.clipboardData);
       if (!img) return;
       if (state.activePanel === "translate") {
         ev.preventDefault();
@@ -555,8 +654,9 @@
       var conn = state.connection;
       var asr = state.asr || {};
       var ollama = state.ollama || {};
+      var nmt = state.nmt || {};
       if (conn === "connected") {
-        if (asrReady(asr) && ollamaReady(ollama)) {
+        if (asrReady(asr) && ollamaReady(ollama) && nmtReady(nmt)) {
           connDot.className = "dot ok";
           connText.textContent = "已就绪";
         } else {
@@ -593,13 +693,36 @@
         setupNavDot.className = "dot";
       }
 
+      var pref = normalizeThemePref(state.themePref);
       var isDark = state.theme === "dark";
+      var effLabel = isDark ? "深色" : "浅色";
       V3.dom.empty(themeIconWrap);
-      themeIconWrap.appendChild(V3.dom.icon(isDark ? "moon" : "sun"));
+      themeIconWrap.appendChild(V3.dom.icon(pref === "system" ? "monitor" : (isDark ? "moon" : "sun"), "ic ic-sm"));
       themeIconWrap.appendChild(document.createTextNode("外观主题"));
-      themeBadge.textContent = isDark ? "深色" : "浅色";
+      themeStateHint.textContent = pref === "system" ? ("系统 · " + effLabel) : ("固定 · " + effLabel);
+      Object.keys(themeSegButtons).forEach(function (key) {
+        var active = key === pref;
+        var btn = themeSegButtons[key];
+        btn.className = active ? "on" : "";
+        btn.setAttribute("aria-checked", String(active));
+      });
 
       V3.dom.empty(railStatusList);
+      var ocrCap = findOcrCapability(state.capabilities);
+      var ocrDot = !isConnected(state) ? "" : (ocrCap && ocrCap.available === false ? "err" : "ok");
+      var ocrLabel = !isConnected(state)
+        ? "RapidOCR 未读取"
+        : (ocrCap && ocrCap.available === false ? "RapidOCR 异常" : "RapidOCR 常驻就绪");
+
+      var nmtDot = !isConnected(state)
+        ? ""
+        : (nmtReady(nmt) ? "ok" : (nmt.status === "failed" ? "err" : "warn"));
+      var nmtLabel = !isConnected(state)
+        ? "本地 NMT 未读取"
+        : (nmtReady(nmt)
+            ? "本地 NMT 中⇄英 就绪"
+            : (nmt.status === "downloading" ? "本地 NMT 下载中" : "本地 NMT 未就绪"));
+
       var asrDot = !isConnected(state) ? "" : (asrReady(asr) ? "ok" : (asr.status === "failed" ? "err" : "warn"));
       var asrLabel = !isConnected(state)
         ? V3.labels.FIXED_MODELS.asr + " 未读取"
@@ -609,14 +732,17 @@
         ? V3.labels.FIXED_MODELS.ollama + " 未读取"
         : (ollamaReady(ollama) ? V3.labels.FIXED_MODELS.ollama + " 就绪" : V3.labels.FIXED_MODELS.ollama + " 未就绪");
 
-      railStatusList.appendChild(V3.dom.el("div", { className: "rail-status-row" }, [
-        V3.dom.el("span", { className: "dot" + (asrDot ? " " + asrDot : ""), "aria-hidden": "true" }),
-        V3.dom.el("span", { className: "rail-status-text", text: asrLabel })
-      ]));
-      railStatusList.appendChild(V3.dom.el("div", { className: "rail-status-row" }, [
-        V3.dom.el("span", { className: "dot" + (olDot ? " " + olDot : ""), "aria-hidden": "true" }),
-        V3.dom.el("span", { className: "rail-status-text", text: olLabel })
-      ]));
+      [
+        { dot: ocrDot, text: ocrLabel },
+        { dot: nmtDot, text: nmtLabel },
+        { dot: asrDot, text: asrLabel },
+        { dot: olDot, text: olLabel }
+      ].forEach(function (item) {
+        railStatusList.appendChild(V3.dom.el("div", { className: "rail-status-row" }, [
+          V3.dom.el("span", { className: "dot" + (item.dot ? " " + item.dot : ""), "aria-hidden": "true" }),
+          V3.dom.el("span", { className: "rail-status-text", text: item.text })
+        ]));
+      });
 
       V3.dom.empty(railKeysBox);
       HOTKEY_ORDER.forEach(function (keyName) {
@@ -908,7 +1034,7 @@
 
       var metaBits = [];
       if (phase === "result") {
-        metaBits.push(V3.labels.FIXED_MODELS.ollama);
+        metaBits.push(tr.ocr_text ? "RapidOCR + 本地 NMT" : V3.labels.FIXED_MODELS.ollama);
         if (typeof tr.elapsedMs === "number" && isFinite(tr.elapsedMs)) {
           metaBits.push(Math.round(tr.elapsedMs) + "ms");
         }
@@ -1082,8 +1208,14 @@
       }
       var syncInput = !!(patch.translate && Object.prototype.hasOwnProperty.call(patch.translate, "sourceText"));
       state = V3.defaults.merge(state, patch);
-      if (patch.theme) {
-        state.theme = applyThemeAttr(patch.theme);
+      if (patch.themePref || patch.theme) {
+        var nextPref = patch.themePref != null ? normalizeThemePref(patch.themePref) : state.themePref;
+        var explicitEff = patch.theme === "light" || patch.theme === "dark"
+          ? patch.theme
+          : (nextPref === "system" ? state.theme : nextPref);
+        var appliedTheme = applyThemeAttr(nextPref, explicitEff);
+        state.themePref = appliedTheme.pref;
+        state.theme = appliedTheme.theme;
       }
       if (patch.translate_lang_pair) {
         if (!(patch.translate && patch.translate.lang_pair)) {

@@ -1,5 +1,8 @@
-/* 设置「模型与服务」子标签纯 UI：两个模型的就绪状态、一键装齐五步进度与单按钮、看护组件状态与「重试」、开机自启开关。
- * 持久 DOM 原地更新：一键装齐进行中每秒重读状态时，步骤行、进度槽、按钮与开关均不销毁重建，流动动画不被重置、点击不会被吞掉。
+/* 设置「模型与服务」子标签纯 UI（方案 A）：
+ * - 本地引擎与模型 4 行：RapidOCR（内置常驻）+ 截屏极速翻译模型（中⇄英本地 NMT，带独立下载按钮与进度）+ 语音识别（Qwen3-ASR-1.7B）+ 纠错与工作台精翻（Ollama qwen3.5:4b）
+ * - 一键装齐 6 步进度与单按钮（nmt_download 置首）
+ * - 后台看护组件状态与「重试」、开机自启开关
+ * 持久 DOM 原地更新：装齐或下载进行中每秒重读状态时，步骤行、进度槽、按钮与开关均不销毁重建，流动动画不被重置、点击不会被吞掉。
  * 只呈现业务层给出的状态，不发请求、不推算进度；动作经 invoke(钩子名, 参数) 交给业务层。
  */
 (function (V3) {
@@ -109,19 +112,93 @@
     };
   }
 
-  /* ---------- 两个模型行（无动作按钮，缺什么由一键装齐补齐） ---------- */
   function applyModelBadge(el, status) {
     if (status === "ready") setBadge(el, "ok", "已就绪");
     else if (status === "downloading") setBadge(el, "warn", "下载中");
     else if (status === "failed") setBadge(el, "danger", "失败");
-    else if (status === "missing") setBadge(el, "warn", "未就绪");
+    else if (status === "missing") setBadge(el, "warn", "未安装");
     else setBadge(el, "", "未读取");
+  }
+
+  function findOcrCapability(capabilities) {
+    if (!Array.isArray(capabilities)) return null;
+    for (var i = 0; i < capabilities.length; i += 1) {
+      if (capabilities[i] && capabilities[i].id === "ocr_engine") return capabilities[i];
+    }
+    return null;
+  }
+
+  function updateRapidOcr(slot, badgeEl, state, connected) {
+    if (!connected) {
+      slot.showText("尚未读取状态", false);
+      setBadge(badgeEl, "", "未读取");
+      return;
+    }
+    var cap = findOcrCapability(state.capabilities);
+    if (cap && cap.available === false) {
+      slot.showText(cap.detail || cap.message || "RapidOCR 不可用", true);
+      setBadge(badgeEl, "danger", "异常");
+      return;
+    }
+    var detail = (cap && (cap.detail || cap.message))
+      || "ONNX Runtime 内置常驻内存 · 支持简/繁/英混排，无需预处理预设";
+    slot.showText(detail, false);
+    setBadge(badgeEl, "ok", "已就绪");
+  }
+
+  function updateNmt(slot, badgeEl, downloadBtn, nmt, connected, installAll) {
+    var installRunning = !!(installAll && installAll.state === "running");
+    if (!connected) {
+      slot.showText("尚未读取状态", false);
+      applyModelBadge(badgeEl, "unknown");
+      downloadBtn.hidden = true;
+      downloadBtn.disabled = true;
+      return;
+    }
+    var st = nmt.status;
+    applyModelBadge(badgeEl, st);
+
+    if (st === "downloading") {
+      if (nmt.progress) slot.showProgress(nmt.progress, nmt.message || "下载中");
+      else slot.showText(nmt.message || "正在下载截屏极速翻译模型…", false);
+      downloadBtn.hidden = true;
+      downloadBtn.disabled = true;
+      return;
+    }
+    if (st === "failed") {
+      slot.showText(nmt.message || "下载或校验失败（语音与工作台 4B 翻译不受影响）", true);
+      downloadBtn.textContent = "重试下载";
+      downloadBtn.hidden = false;
+      downloadBtn.disabled = installRunning;
+      return;
+    }
+    if (st === "missing") {
+      var missingHint = nmt.message || "尚未下载中⇄英本地轻量 NMT，截屏翻译暂不可用（语音与工作台 4B 翻译不受影响）";
+      slot.showText(missingHint, false);
+      downloadBtn.textContent = "单独下载";
+      downloadBtn.hidden = false;
+      downloadBtn.disabled = installRunning;
+      return;
+    }
+    if (st === "ready") {
+      var bits = ["纯离线中⇄英双向 · 与 4B 大模型解耦"];
+      if (nmt.sizeLabel) bits.push(nmt.sizeLabel);
+      if (nmt.message) bits.push(nmt.message);
+      slot.showText(bits.join(" · "), false);
+      downloadBtn.hidden = true;
+      downloadBtn.disabled = true;
+      return;
+    }
+    slot.showText("检测中…", false);
+    downloadBtn.hidden = true;
+    downloadBtn.disabled = true;
   }
 
   function updateAsrBadge(el, asr, connected) {
     if (!connected) { applyModelBadge(el, "unknown"); return; }
     if (asr.status === "ready" && asr.sidecarRunning === true) { applyModelBadge(el, "ready"); return; }
     if (asr.status === "ready") { setBadge(el, "warn", "未启动"); return; }
+    if (asr.status === "missing") { setBadge(el, "warn", "未就绪"); return; }
     applyModelBadge(el, asr.status);
   }
 
@@ -129,9 +206,10 @@
     if (!connected) { applyModelBadge(el, "unknown"); return; }
     if (ollama.modelStatus === "downloading") { applyModelBadge(el, "downloading"); return; }
     if (ollama.modelStatus === "failed") { applyModelBadge(el, "failed"); return; }
-    if (ollama.installed === false) { applyModelBadge(el, "missing"); return; }
+    if (ollama.installed === false) { setBadge(el, "warn", "未就绪"); return; }
     if (ollama.running === false) { setBadge(el, "warn", "未运行"); return; }
     if (ollama.modelStatus === "ready" && ollama.running === true) { applyModelBadge(el, "ready"); return; }
+    if (ollama.modelStatus === "missing") { setBadge(el, "warn", "未就绪"); return; }
     applyModelBadge(el, ollama.modelStatus);
   }
 
@@ -161,20 +239,21 @@
       else slot.showText("下载中…", false);
       return;
     }
-    if (ollama.installed === false) { slot.showText(ollama.message || "未安装 Ollama，纠错与翻译不可用", true); return; }
-    if (ollama.running === false) { slot.showText(ollama.message || "Ollama 已安装但未运行，润色与截图翻译不可用", true); return; }
+    if (ollama.installed === false) { slot.showText(ollama.message || "未安装 Ollama，语音润色与工作台精翻不可用", true); return; }
+    if (ollama.running === false) { slot.showText(ollama.message || "Ollama 已安装但未运行，语音润色与工作台精翻不可用", true); return; }
     if (ollama.modelStatus === "failed") { slot.showText(ollama.message || "模型不可用", true); return; }
     if (ollama.modelStatus === "missing") { slot.showText(ollama.message || "模型尚未下载", false); return; }
     if (ollama.modelStatus === "ready" && ollama.running === true) {
       var bits = [ollama.version ? ("Ollama " + ollama.version + " 运行中") : "Ollama 运行中"];
       bits.push(ollama.sizeLabel ? ("模型已下载 " + ollama.sizeLabel) : "模型已就绪");
+      bits.push("用于语音润色与工作台长文精翻");
       slot.showText(bits.join(" · "), false);
       return;
     }
     slot.showText("检测中…", false);
   }
 
-  /* ---------- 一键装齐五步 ---------- */
+  /* ---------- 一键装齐六步 ---------- */
   function updateStepSub(slot, step) {
     if (step.state === "running") {
       if (step.progress) slot.showProgress(step.progress, step.message || "进行中");
@@ -203,6 +282,21 @@
 
   function createModelsView(options) {
     var invoke = options.invoke;
+
+    var rapidOcrSubSlot = createProgressSlot();
+    var rapidOcrBadgeEl = badge("", "");
+
+    var nmtSubSlot = createProgressSlot();
+    var nmtBadgeEl = badge("", "");
+    var nmtDownloadBtn = V3.dom.el("button", {
+      type: "button",
+      className: "btn btn-sm",
+      dataset: { role: "nmt-download" },
+      hidden: true,
+      disabled: true,
+      text: "单独下载",
+      onClick: function () { invoke("onDownloadNmt"); }
+    });
 
     var asrSubSlot = createProgressSlot();
     var asrBadgeEl = badge("", "");
@@ -243,38 +337,43 @@
     var serviceRowsEl = V3.dom.el("div", { className: "rows" }, [componentsEmpty, autostartRow]);
     var componentRows = {};
 
-    function modelRow(title, modelName, subSlot, badgeEl) {
-      return V3.dom.el("div", { className: "row" }, [
+    function modelRow(key, title, modelName, roleTag, subSlot, badgeEl, actionBtn) {
+      var children = [
         V3.dom.el("div", { className: "row-main" }, [
           V3.dom.el("div", { className: "row-title" }, [
-            document.createTextNode(title + " "),
-            V3.dom.el("span", { className: "mono muted", text: modelName })
+            document.createTextNode(title),
+            V3.dom.el("span", { className: "mono muted", text: modelName }),
+            V3.dom.el("span", { className: "role-tag", text: roleTag })
           ]),
           subSlot.textEl,
           subSlot.barEl
-        ]),
-        badgeEl
-      ]);
+        ])
+      ];
+      if (actionBtn) children.push(actionBtn);
+      children.push(badgeEl);
+      return V3.dom.el("div", { className: "row", dataset: { model: key } }, children);
     }
 
     /* 三个分区直接挂进设置面板（.setup-pane 以 gap 排布分区间距）。 */
     var sections = [
       V3.dom.el("div", { className: "setup-section" }, [
-        V3.dom.el("h2", { text: "两个本地模型与服务" }),
+        V3.dom.el("h2", { text: "本地引擎与模型" }),
         V3.dom.el("div", { className: "rows" }, [
-          modelRow("语音识别", V3.labels.FIXED_MODELS.asr, asrSubSlot, asrBadgeEl),
-          modelRow("纠错与翻译", V3.labels.FIXED_MODELS.ollama, ollamaSubSlot, ollamaBadgeEl)
+          modelRow("rapidocr", "文字识别", V3.labels.FIXED_MODELS.rapidocr, "内置常驻", rapidOcrSubSlot, rapidOcrBadgeEl),
+          modelRow("nmt", "截屏极速翻译模型", V3.labels.FIXED_MODELS.nmt, "截屏秒翻", nmtSubSlot, nmtBadgeEl, nmtDownloadBtn),
+          modelRow("asr", "语音识别", V3.labels.FIXED_MODELS.asr, "语音转写", asrSubSlot, asrBadgeEl),
+          modelRow("ollama", "纠错与工作台精翻", V3.labels.FIXED_MODELS.ollama, "润色与精翻", ollamaSubSlot, ollamaBadgeEl)
         ]),
         V3.dom.el("p", {
           className: "hint",
-          text: "模型固定，不提供切换。缺少的组件用下方「一键装齐」安装。没有进度数据时不会显示百分比。"
+          text: "截屏翻译由常驻 RapidOCR 与本地轻量 NMT 承接，与 4B 大模型解耦。缺少的组件可用「单独下载」或下方「一键装齐」补齐；无进度数据时不显示假百分比。"
         })
       ]),
       V3.dom.el("div", { className: "setup-section" }, [
-        V3.dom.el("h2", { text: "一键装齐" }),
+        V3.dom.el("h2", { text: "一键装齐（6 步）" }),
         V3.dom.el("p", {
           className: "hint",
-          text: "按顺序安装 Ollama 程序、纠错与翻译模型、语音识别运行环境与模型。已具备的步骤自动跳过；某步失败即停在该步，可从该步重试。"
+          text: "按顺序下载截屏极速翻译模型、安装 Ollama 与 4B 精翻模型、安装语音识别运行环境与模型（RapidOCR 随应用内置无需下载）。已具备的步骤自动跳过；某步失败即停在该步，可从该步重试。"
         }),
         stepsEl,
         V3.dom.el("div", { className: "actions" }, [installBtn])
@@ -390,6 +489,8 @@
 
     function update(state) {
       var connected = isConnected(state);
+      updateRapidOcr(rapidOcrSubSlot, rapidOcrBadgeEl, state, connected);
+      updateNmt(nmtSubSlot, nmtBadgeEl, nmtDownloadBtn, state.nmt || {}, connected, state.installAll);
       updateAsrSub(asrSubSlot, state.asr || {}, connected);
       updateAsrBadge(asrBadgeEl, state.asr || {}, connected);
       updateOllamaSub(ollamaSubSlot, state.ollama || {}, connected);

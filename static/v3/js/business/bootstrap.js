@@ -1,10 +1,131 @@
-/* 两页显式业务启动（home / voice）。已有 __V3_HOOKS__ 夹具且未要求启动业务时保持离线。 */
+/* 两页显式业务启动（home / voice）。已有 __V3_HOOKS__ 夹具且未要求启动业务时保持离线。
+ * 解析期同步注册主窗桥接钩子 window.__v3Navigate / window.__v3ApplyTheme 并带预挂载缓冲，根治 NavigationCompleted 竞态。
+ */
 (function (root) {
   "use strict";
 
   var SCRIPT_PAGE = (typeof document !== "undefined" && document.currentScript && document.currentScript.getAttribute("data-page")) || "";
   var DEFAULT_CSS_MAX_RETRIES = 2;
   var DEFAULT_CSS_RETRY_TIMEOUT_MS = 4000;
+
+  /* ---------- 同步主窗桥接与预挂载缓冲（脚本解析即生效，不等 /openapi.json） ---------- */
+  function normalizeThemePref(value) {
+    if (value === "system" || value === "light" || value === "dark") return value;
+    return "system";
+  }
+
+  function resolveBridgeEffectiveTheme(pref, effective, winObj, docObj) {
+    if (effective === "light" || effective === "dark") return effective;
+    if (pref === "light" || pref === "dark") return pref;
+    if (winObj && typeof winObj.matchMedia === "function") {
+      try {
+        return winObj.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      } catch (err) {}
+    }
+    var ds = docObj && docObj.documentElement && docObj.documentElement.dataset;
+    if (ds && (ds.theme === "light" || ds.theme === "dark")) return ds.theme;
+    return "light";
+  }
+
+  function routeToOfflinePanel(route) {
+    var raw = String(route || "").trim();
+    if (!raw || raw === "/") return "translate";
+    var clean = raw.split("?")[0].replace(/^#/, "").replace(/^\/+|\/+$/g, "");
+    var allowed = { translate: 1, ocr: 1, history: 1, lan: 1, setup: 1, logs: 1, about: 1 };
+    return allowed[clean] ? clean : "translate";
+  }
+
+  function applyThemeDatasetImmediate(docObj, pref, effective) {
+    if (!docObj || !docObj.documentElement) return;
+    if (docObj.documentElement.dataset) {
+      docObj.documentElement.dataset.theme = effective;
+      docObj.documentElement.dataset.themePref = pref;
+    }
+    if (typeof docObj.getElementById === "function") {
+      var initBg = docObj.getElementById("v3-initial-bg");
+      if (initBg && initBg.parentNode && typeof initBg.parentNode.removeChild === "function") {
+        initBg.parentNode.removeChild(initBg);
+      }
+    }
+  }
+
+  function installWindowBridge(winObj, docObj) {
+    var w = winObj || (typeof window !== "undefined" ? window : null);
+    var d = docObj || (w && w.document) || (typeof document !== "undefined" ? document : null);
+    if (!w) return null;
+
+    var bridge = {
+      controller: null,
+      view: null,
+      pendingRoute: null,
+      pendingTheme: null,
+      bind: function (controller, view) {
+        bridge.controller = controller || null;
+        bridge.view = view || null;
+        if (bridge.pendingTheme) {
+          var t = bridge.pendingTheme;
+          bridge.pendingTheme = null;
+          if (bridge.controller && typeof bridge.controller.applyHostTheme === "function") {
+            bridge.controller.applyHostTheme(t.pref, t.effective);
+          } else if (bridge.view && typeof bridge.view.setState === "function") {
+            bridge.view.setState({ themePref: t.pref, theme: t.effective });
+          }
+        }
+        if (bridge.pendingRoute != null) {
+          var r = bridge.pendingRoute;
+          bridge.pendingRoute = null;
+          if (bridge.controller && typeof bridge.controller.navigate === "function") {
+            bridge.controller.navigate(r);
+          } else if (bridge.view && typeof bridge.view.setPanel === "function") {
+            bridge.view.setPanel(routeToOfflinePanel(r));
+          }
+        }
+      },
+      unbind: function (controller) {
+        if (!controller || bridge.controller === controller) {
+          bridge.controller = null;
+          bridge.view = null;
+        }
+      }
+    };
+
+    w.__v3Navigate = function (route) {
+      var normalized = route != null ? String(route) : "/";
+      if (bridge.controller && typeof bridge.controller.navigate === "function") {
+        return bridge.controller.navigate(normalized);
+      }
+      if (bridge.view && typeof bridge.view.setPanel === "function") {
+        bridge.view.setPanel(routeToOfflinePanel(normalized));
+        return true;
+      }
+      bridge.pendingRoute = normalized;
+      return true;
+    };
+
+    w.__v3ApplyTheme = function (pref, effective) {
+      var nextPref = normalizeThemePref(pref);
+      var nextEff = resolveBridgeEffectiveTheme(nextPref, effective, w, d);
+      applyThemeDatasetImmediate(d, nextPref, nextEff);
+      if (bridge.controller && typeof bridge.controller.applyHostTheme === "function") {
+        bridge.controller.applyHostTheme(nextPref, nextEff);
+        return true;
+      }
+      if (bridge.view && typeof bridge.view.setState === "function") {
+        bridge.view.setState({ themePref: nextPref, theme: nextEff });
+        return true;
+      }
+      bridge.pendingTheme = { pref: nextPref, effective: nextEff };
+      return true;
+    };
+
+    w.__v3Bridge = bridge;
+    return bridge;
+  }
+
+  var globalBridge = installWindowBridge(
+    typeof window !== "undefined" ? window : null,
+    typeof document !== "undefined" ? document : null
+  );
 
   function getLinkHref(link) {
     if (!link) return "";
@@ -239,6 +360,15 @@
     return null;
   }
 
+  function readInitialThemeState(doc) {
+    var out = {};
+    var ds = doc && doc.documentElement && doc.documentElement.dataset;
+    if (!ds) return out;
+    if (ds.theme === "light" || ds.theme === "dark") out.theme = ds.theme;
+    if (ds.themePref === "system" || ds.themePref === "light" || ds.themePref === "dark") out.themePref = ds.themePref;
+    return out;
+  }
+
   function mountView(page, hooks, initialState, docRef) {
     var d = docRef || (typeof document !== "undefined" ? document : null);
     var app = d && typeof d.getElementById === "function" ? d.getElementById("app") : null;
@@ -303,11 +433,13 @@
     var win = deps.window || (typeof window !== "undefined" ? window : null);
     var loc = deps.location || (typeof location !== "undefined" ? location : null);
     var hist = deps.history || (typeof history !== "undefined" ? history : null);
+    var bridge = (win && win.__v3Bridge) || (win ? installWindowBridge(win, doc) : globalBridge);
     var disposed = false;
     var activeController = null;
     if (win && typeof win.addEventListener === "function") {
       win.addEventListener("pagehide", function () {
         disposed = true;
+        if (bridge && activeController) bridge.unbind(activeController);
         if (activeController && typeof activeController.destroy === "function") {
           activeController.destroy();
         }
@@ -346,7 +478,7 @@
       var catalog = root.createCatalog(docApi);
       var client = createClient(deps, context, catalog);
       var controller;
-      var extraState = { connection: "loading" };
+      var extraState = Object.assign({ connection: "loading" }, page === "home" ? readInitialThemeState(doc) : {});
       if (page === "home") {
         if (initialPanel) extraState.activePanel = initialPanel;
         controller = root.createHomeController({
@@ -360,7 +492,9 @@
           setTimeout: deps.setTimeout,
           clearTimeout: deps.clearTimeout,
           location: loc,
-          history: hist
+          history: hist,
+          window: win,
+          matchMedia: deps.matchMedia
         });
       } else if (page === "voice") {
         controller = root.createVoiceController({
@@ -378,6 +512,10 @@
       var view = mountView(page, controller.hooks, extraState, doc);
       controller.bind(view);
       activeController = controller;
+      if (page === "home" && bridge) {
+        bridge.bind(controller, view);
+      }
+      if (win) win.__v3Ready = true;
       window.__v3Business = {
         page: page,
         context: context,
@@ -406,14 +544,18 @@
       }
       var message = (err && err.message) || "无法加载接口说明";
       var hooks = {};
-      var failState = {
+      var failState = Object.assign({
         connection: "error",
         connectionError: message,
         message: message,
         statusNotice: message
-      };
+      }, page === "home" ? readInitialThemeState(doc) : {});
       if (initialPanel) failState.activePanel = initialPanel;
       var view = mountView(page, hooks, failState, doc);
+      if (page === "home" && bridge) {
+        bridge.bind(null, view);
+      }
+      if (win) win.__v3Ready = true;
       window.__v3Business = { page: page, error: message, view: view };
       return cssPromise.then(function (cssResult) {
         if (disposed || !cssResult || cssResult.ok) return;
@@ -432,12 +574,19 @@
   function boot(page) {
     page = page || SCRIPT_PAGE;
     if (!shouldStartBusiness()) {
-      var initState = Object.assign({}, (window.__V3_HOOKS__ && window.__V3_HOOKS__.initialState) || {});
+      var initState = Object.assign(
+        page === "home" ? readInitialThemeState(typeof document !== "undefined" ? document : null) : {},
+        (window.__V3_HOOKS__ && window.__V3_HOOKS__.initialState) || {}
+      );
       if (page === "home" && !initState.activePanel && !initState.panel) {
         var detected = detectInitialHomePanel(typeof location !== "undefined" ? location : null);
         if (detected) initState.activePanel = detected;
       }
-      mountView(page, window.__V3_HOOKS__ || {}, initState);
+      var mounted = mountView(page, window.__V3_HOOKS__ || {}, initState);
+      if (page === "home" && globalBridge) {
+        globalBridge.bind(null, mounted);
+      }
+      if (typeof window !== "undefined") window.__v3Ready = true;
       return Promise.resolve();
     }
     return startPage(page, window.__V3_BUSINESS_DEPS__ || {});
@@ -448,6 +597,7 @@
   root.loadOpenApi = loadOpenApi;
   root.shouldStartBusiness = shouldStartBusiness;
   root.ensureStylesheetsLoaded = ensureStylesheetsLoaded;
+  root.installWindowBridge = installWindowBridge;
 
   if (SCRIPT_PAGE && typeof document !== "undefined") {
     if (document.readyState === "loading") {

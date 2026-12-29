@@ -32,7 +32,7 @@ for (const file of jsFiles) {
 const context = { window: {}, console: console };
 context.window.V3 = {};
 vm.createContext(context);
-for (const name of ["dom.js", "labels.js", "icons.js", "defaults.js", "hotkey-capture.js", "ocr-presets.js", "ocr-panel.js", "logs-panel.js", "about-panel.js"]) {
+for (const name of ["dom.js", "labels.js", "icons.js", "defaults.js", "hotkey-capture.js", "ocr-panel.js", "logs-panel.js", "about-panel.js"]) {
   vm.runInContext(fs.readFileSync(path.join(v3js, name), "utf8"), context, { filename: name });
 }
 const V3 = context.window.V3 || context.V3;
@@ -41,6 +41,25 @@ if (V3.labels.FIXED_MODELS.asr !== "Qwen3-ASR-1.7B") fail("固定识别模型名
 else pass("固定识别模型为 Qwen3-ASR-1.7B");
 if (V3.labels.FIXED_MODELS.ollama !== "qwen3.5:4b") fail("固定纠错模型名不正确");
 else pass("固定纠错模型为 qwen3.5:4b");
+if (!V3.labels.FIXED_MODELS.rapidocr || !/RapidOCR/.test(V3.labels.FIXED_MODELS.rapidocr)) fail("RapidOCR 固定引擎名缺失");
+else pass("固定 OCR 引擎为 " + V3.labels.FIXED_MODELS.rapidocr);
+if (!V3.labels.FIXED_MODELS.nmt || !/CTranslate2/.test(V3.labels.FIXED_MODELS.nmt)) fail("本地 NMT 固定模型名缺失");
+else pass("固定截屏快翻模型为 " + V3.labels.FIXED_MODELS.nmt);
+
+const stepOrder = Object.keys(V3.labels.INSTALL_STEP || {});
+if (stepOrder.join(",") !== "nmt_download,ollama_install,wait_ollama,ollama_pull,asr_runtime_install,asr_download") {
+  fail("INSTALL_STEP 应按 6 步固定顺序且 nmt_download 置首：" + JSON.stringify(stepOrder));
+} else pass("INSTALL_STEP 覆盖 6 步固定顺序（nmt_download 置首）");
+
+const themePrefValues = Array.isArray(V3.labels.UI_THEME_OPTIONS) ? V3.labels.UI_THEME_OPTIONS.map((t) => t.value) : [];
+if (
+  themePrefValues.join(",") !== "system,light,dark" ||
+  V3.labels.uiTheme("system") !== "跟随系统" ||
+  V3.labels.uiTheme("light") !== "浅色" ||
+  V3.labels.uiTheme("dark") !== "深色"
+) {
+  fail("labels.js 三态外观主题常量不正确：" + JSON.stringify(themePrefValues));
+} else pass("labels.js 导出三态外观主题 UI_THEME_OPTIONS（system / light / dark）与中文标签");
 
 const setupTabIds = Array.isArray(V3.labels.SETUP_TABS) ? V3.labels.SETUP_TABS.map((t) => t.id) : [];
 if (
@@ -97,12 +116,12 @@ if (
 const iconsSrc = fs.readFileSync(path.join(v3js, "icons.js"), "utf8");
 const requiredIcons = [
   "i-swap", "i-lock", "i-file-text", "i-info", "i-search", "i-external",
-  "i-sliders", "i-plus", "i-chevron-up", "i-chevron-down", "i-edit", "i-play", "i-rotate-ccw"
+  "i-monitor", "i-sun", "i-moon", "i-zap", "i-download"
 ];
 const missingIcons = requiredIcons.filter((id) => !iconsSrc.includes('id="' + id + '"'));
 if (missingIcons.length || (iconsSrc.match(/id="i-trash"/g) || []).length !== 1) {
   fail("icons.js 缺少图标（" + missingIcons.join(", ") + "）或重复定义 i-trash");
-} else pass("icons.js 包含全部新增图标（含 7 枚 OCR 预设矢量图标）并复用唯一 i-trash");
+} else pass("icons.js 包含全部核心与三态主题/图译矢量图标并复用唯一 i-trash");
 
 if (V3.labels.source("desktop") !== "本机" || V3.labels.source("web") !== "手机" || V3.labels.source("resend") !== "重发") {
   fail("来源标签不正确");
@@ -111,8 +130,9 @@ if (V3.labels.source("desktop") !== "本机" || V3.labels.source("web") !== "手
 if (V3.labels.polish("failed") !== "润色失败" || V3.labels.polish("on") !== "已润色") fail("润色标签不正确");
 else pass("HistoryPolish 中文标签正确");
 
-if (V3.labels.errorCode("ocr_language_missing") !== "缺少识别语言包") fail("错误码标签缺失");
-else pass("错误码中文标签可用");
+if (Object.prototype.hasOwnProperty.call(V3.labels.ERROR_CODE, "ocr_language_missing")) {
+  fail("ERROR_CODE 仍残留已删除的 ocr_language_missing");
+} else pass("ERROR_CODE 已清理废弃 ocr_language_missing");
 
 if (V3.labels.formatError("translate_failed", "本地模型无响应") !== "翻译失败：本地模型无响应") {
   fail("错误格式化不正确：" + V3.labels.formatError("translate_failed", "本地模型无响应"));
@@ -181,91 +201,38 @@ if (
 } else pass("aboutPanel.asrVariantBadge 五态徽章映射正确（cuda/mps/cpu=ok, null=warn未安装, corrupt=danger清单损坏）");
 
 if (
-  V3.labels.OCR_PREPROCESS_MAX_ENABLED !== 3 ||
-  V3.labels.ocrBinarizeMode("off") !== "关闭" ||
-  V3.labels.ocrBinarizeMode("otsu") !== "自动 (Otsu)" ||
-  V3.labels.ocrBinarizeMode("manual") !== "手动" ||
-  V3.labels.ocrBinarizeMode("adaptive_future") !== "adaptive_future" ||
-  V3.labels.ocrRunMode("preset_chain") !== "启用预设链路" ||
-  Object.prototype.hasOwnProperty.call(V3.labels, "OCR_STARTER_TEMPLATES") ||
-  Object.prototype.hasOwnProperty.call(V3.labels, "OCR_PREPROCESS_STARTER_TEMPLATES")
+  Object.prototype.hasOwnProperty.call(V3.labels, "OCR_PREPROCESS_MAX_ENABLED") ||
+  Object.prototype.hasOwnProperty.call(V3.labels, "OCR_BINARIZE_MODE") ||
+  Object.prototype.hasOwnProperty.call(V3.labels, "OCR_RUN_MODE") ||
+  Object.prototype.hasOwnProperty.call(V3, "ocrPresets")
 ) {
-  fail("labels.js OCR 枚举映射不正确或违规导出了起步模板副本");
-} else pass("labels.js OCR 枚举映射与未知透传正确且未复制起步模板参数");
+  fail("仍残留已废弃的 OCR 预处理枚举或 V3.ocrPresets 模块");
+} else pass("已彻底清理废弃 OCR 预处理枚举与 V3.ocrPresets 模块");
 
-if (
-  !V3.ocrPresets ||
-  typeof V3.ocrPresets.cloneParams !== "function" ||
-  typeof V3.ocrPresets.generatePresetId !== "function" ||
-  typeof V3.ocrPresets.extractImageFile !== "function" ||
-  typeof V3.ocrPresets.paramChipLabels !== "function" ||
-  typeof V3.ocrPresets.formatAttemptLabel !== "function" ||
-  typeof V3.ocrPresets.summarizeOcrMeta !== "function"
-) {
-  fail("ocr-presets.js 未导出必需纯函数（cloneParams / generatePresetId / extractImageFile / paramChipLabels / formatAttemptLabel / summarizeOcrMeta）");
+if (!V3.dom || typeof V3.dom.extractImageFile !== "function") {
+  fail("dom.js 未导出单源 extractImageFile");
 } else {
-  const clamped = V3.ocrPresets.cloneParams({ invert: 1, contrast: 9.9, brightness: 0.1, sharpen: -2, binarize_mode: "bogus", threshold: 999 });
-  if (
-    clamped.invert !== true ||
-    clamped.contrast !== 3.0 ||
-    clamped.brightness !== 0.5 ||
-    clamped.sharpen !== 0.0 ||
-    clamped.binarize_mode !== "off" ||
-    clamped.threshold !== 255
-  ) {
-    fail("ocrPresets.cloneParams 越界裁剪或枚举归一化失败：" + JSON.stringify(clamped));
-  } else pass("ocrPresets.cloneParams 正常裁剪越界数值并归一化未知二值化模式");
-
-  const id1 = V3.ocrPresets.generatePresetId([]);
-  const id2 = V3.ocrPresets.generatePresetId([{ id: id1 }]);
-  if (!id1 || !id2 || id1 === id2) {
-    fail("ocrPresets.generatePresetId 未生成无碰撞 ID：" + id1 + " / " + id2);
-  } else pass("ocrPresets.generatePresetId 生成非空且与已有列表无碰撞 ID");
-
   const fakeImg = { name: "shot.png", type: "image/png" };
   const fakeTxt = { name: "note.txt", type: "text/plain" };
   if (
-    V3.ocrPresets.extractImageFile({ items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImg }] }) !== fakeImg ||
-    V3.ocrPresets.extractImageFile({ files: [fakeTxt, fakeImg] }) !== fakeImg ||
-    V3.ocrPresets.extractImageFile({ files: [fakeTxt] }) !== null
+    V3.dom.extractImageFile({ items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImg }] }) !== fakeImg ||
+    V3.dom.extractImageFile({ files: [fakeTxt, fakeImg] }) !== fakeImg ||
+    V3.dom.extractImageFile({ files: [fakeTxt] }) !== null
   ) {
-    fail("ocrPresets.extractImageFile 提取图片文件行为不正确");
-  } else pass("ocrPresets.extractImageFile 正确从 items/files 提取图片并忽略非图片");
-
-  const attRank1 = V3.ocrPresets.formatAttemptLabel({ label: "深底反色", rank: 1, confidence: 34, accepted: false });
-  const attRank3 = V3.ocrPresets.formatAttemptLabel({ label: "强黑白字幕", rank: 3, confidence: 91, accepted: true });
-  const attOrig = V3.ocrPresets.formatAttemptLabel({ label: "默认原图", rank: null, confidence: 78, accepted: true });
-  if (
-    attRank1 !== "#1 深底反色 34%" ||
-    attRank3 !== "#3 强黑白字幕 91% ✓" ||
-    attOrig !== "默认原图 78% ✓"
-  ) {
-    fail("ocrPresets.formatAttemptLabel 未按真实线格式（rank 非空拼 #rank、rank=null 不加 #）格式化：" + JSON.stringify({ attRank1, attRank3, attOrig }));
-  } else pass("ocrPresets.formatAttemptLabel 按真实后端线格式拼接 #rank 前缀（rank=null 不加 #）");
-
-  const sOrig = V3.ocrPresets.summarizeOcrMeta({ run_mode: "original", confidence: 88, elapsed_ms: 140, early_stopped: false, fallback_to_original: false, attempts: [{ label: "默认原图", rank: null, confidence: 88, accepted: true }] });
-  const sDraft = V3.ocrPresets.summarizeOcrMeta({ run_mode: "draft_params", confidence: 94, elapsed_ms: 210, early_stopped: false, fallback_to_original: false, attempts: [] });
-  const sHit = V3.ocrPresets.summarizeOcrMeta({ run_mode: "preset_chain", matched_preset_name: "深底反色", matched_rank: 2, confidence: 91, elapsed_ms: 380, early_stopped: true, fallback_to_original: false, attempts: [{ label: "暗色终端", rank: 1, confidence: 40, accepted: false }, { label: "深底反色", rank: 2, confidence: 91, accepted: true }] });
-  const sFbOrig = V3.ocrPresets.summarizeOcrMeta({ run_mode: "preset_chain", matched_preset_name: "默认原图", matched_rank: null, confidence: 76, elapsed_ms: 520, early_stopped: false, fallback_to_original: true, attempts: [{ label: "暗色终端", rank: 1, confidence: 40, accepted: false }, { label: "低对比灰字", rank: 2, confidence: 62, accepted: false }, { label: "默认原图", rank: null, confidence: 76, accepted: true }] });
-  const sFbPreset = V3.ocrPresets.summarizeOcrMeta({ run_mode: "preset_chain", matched_preset_name: "低对比增强", matched_rank: 1, confidence: 73, elapsed_ms: 410, early_stopped: false, fallback_to_original: true, attempts: [{ label: "低对比增强", rank: 1, confidence: 73, accepted: true }, { label: "默认原图", rank: null, confidence: 55, accepted: false }] });
-  if (
-    sOrig.badgeTone !== "ok" || !sOrig.badgeText.includes("原图直识") ||
-    sDraft.badgeTone !== "ok" || !sDraft.badgeText.includes("当前参数试识别") ||
-    sHit.badgeTone !== "ok" || !sHit.badgeText.includes("命中 #2") || !sHit.summaryText.includes("早停") ||
-    sFbOrig.badgeTone !== "warn" || !sFbOrig.summaryText.includes("已尝试 2 条预设") ||
-    sFbPreset.badgeTone !== "warn" || !sFbPreset.badgeText.includes("择优 #1") || !sFbPreset.summaryText.includes("已尝试 1 条预设")
-  ) {
-    fail("ocrPresets.summarizeOcrMeta 五态真值表或动态尝试数文案不正确：" + JSON.stringify({ sOrig, sDraft, sHit, sFbOrig, sFbPreset }));
-  } else pass("ocrPresets.summarizeOcrMeta 覆盖 OcrRunMeta 五态真值表且动态展示实际尝试预设数");
+    fail("dom.extractImageFile 提取图片文件行为不正确");
+  } else pass("dom.extractImageFile 单源正确从 items/files 提取图片并忽略非图片");
 }
 
 const home = V3.defaults.homeState();
 if (
   home.connection !== "disconnected" ||
   home.theme !== "light" ||
+  home.themePref !== "system" ||
   home.activePanel !== "translate" ||
   home.setupTab !== "models" ||
   Object.prototype.hasOwnProperty.call(home, "aboutText") ||
+  Object.prototype.hasOwnProperty.call(home, "ocr_preprocess_presets") ||
+  Object.prototype.hasOwnProperty.call(home, "ocrStarterTemplates") ||
   home.log_max_lines !== null ||
   !home.logs ||
   home.logs.phase !== "idle" ||
@@ -284,6 +251,10 @@ if (
   home.about.links !== null ||
   home.about.copyOk !== "" ||
   home.about.copyError !== "" ||
+  !home.nmt ||
+  home.nmt.status !== "unknown" ||
+  home.nmt.modelsPresent !== null ||
+  !Array.isArray(home.nmt.missingPairs) ||
   home.asr.status !== "unknown" ||
   home.asr.sidecarRunning === true ||
   home.ollama.modelStatus !== "unknown" ||
@@ -296,9 +267,6 @@ if (
   home.keywordsDraft !== null ||
   home.translate_lang_pair !== null ||
   home.translate_auto_enabled !== null ||
-  !Array.isArray(home.ocr_preprocess_presets) ||
-  home.ocr_preprocess_presets.length !== 0 ||
-  home.ocrStarterTemplates !== null ||
   home.langPairOptions !== null ||
   home.translateSettingsSaved !== false ||
   Object.prototype.hasOwnProperty.call(home, "translate_target_lang") ||
@@ -321,26 +289,20 @@ if (
   home.translate.manualOverride !== null ||
   home.translate.text !== "" ||
   home.ocr.phase !== "empty" ||
-  home.ocr.mode !== "raw" ||
+  home.ocr.mode !== "translate" ||
   home.ocr.lang_pair !== "zh-en" ||
   home.ocr.source_lang !== null ||
   home.ocr.target_lang !== null ||
   home.ocr.direction_mode !== null ||
-  home.ocr.processedPreviewUrl !== "" ||
-  home.ocr.previewPhase !== "idle" ||
-  home.ocr.previewErrorCode !== null ||
-  home.ocr.previewError !== "" ||
-  home.ocr.ocr_meta !== null ||
-  home.ocr.lastRunKind !== null ||
-  home.ocr.savingPresets !== false ||
-  home.ocr.presetsSaveError !== "" ||
-  home.ocr.presetsSaved !== false ||
+  Object.prototype.hasOwnProperty.call(home.ocr, "processedPreviewUrl") ||
+  Object.prototype.hasOwnProperty.call(home.ocr, "ocr_meta") ||
+  Object.prototype.hasOwnProperty.call(home.ocr, "savingPresets") ||
   home.ocr.ocr_text !== "" ||
   home.lanEntries !== null ||
   home.tokenPresent !== false
 ) {
   fail("homeState 默认状态不合法：" + JSON.stringify(home));
-} else pass("homeState 统一桌面默认状态合法（默认亮色、含音频输入与语言对/自动开关契约字段且无旧键/成功示例/明文令牌）");
+} else pass("homeState 统一桌面默认状态合法（默认 themePref=system、含 nmt 与音频输入/语言对契约字段且无旧 OCR 预设/成功示例/明文令牌）");
 
 function ev(init) {
   return Object.assign({ ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, key: "", code: "" }, init || {});

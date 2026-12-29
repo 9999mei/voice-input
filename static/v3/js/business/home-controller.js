@@ -1,4 +1,4 @@
-/* 主页（方案 C 侧栏工作台）业务控制器：文本翻译、图片 OCR/翻译、历史、局域网扫码与设置聚合。
+/* 主页（方案 A 侧栏工作台）业务控制器：文本翻译、截屏与图译（RapidOCR + 本地 NMT）、历史、局域网扫码、设置与三态主题。
  * 所有接口经由 OpenAPI catalog 按 operationId 派生，不手写路径、不使用 Web Storage、不直接操作 DOM。
  * 明文局域网网址与令牌仅驻留控制器私有闭包，绝不写入视图 state。
  */
@@ -17,6 +17,15 @@
 
   var HISTORY_PAGE_SIZE = 20;
   var DEFAULT_TRANSLATE_DEBOUNCE_MS = 1000;
+  var VALID_PANELS = {
+    translate: true,
+    ocr: true,
+    history: true,
+    lan: true,
+    setup: true,
+    logs: true,
+    about: true
+  };
 
   function scheduleTimer(fn, ms, opts) {
     var start = (opts && opts.setTimeout) || (typeof setTimeout === "function" ? setTimeout : null);
@@ -30,6 +39,23 @@
   function unscheduleTimer(id, opts) {
     var stop = (opts && opts.clearTimeout) || (typeof clearTimeout === "function" ? clearTimeout : null);
     if (stop && id != null) stop(id);
+  }
+
+  function normalizeThemePref(value) {
+    if (value === "system" || value === "light" || value === "dark") return value;
+    return "system";
+  }
+
+  function routeToPanel(route) {
+    var raw = String(route || "").trim();
+    if (!raw || raw === "/") return "translate";
+    var clean = raw.split("?")[0];
+    if (clean.charAt(0) === "#") clean = clean.slice(1);
+    clean = clean.replace(/^\/+|\/+$/g, "");
+    if (!clean) return "translate";
+    if (VALID_PANELS[clean]) return clean;
+    if (clean === "setup") return "setup";
+    return "translate";
   }
 
   function defaultPairParts(pair) {
@@ -76,6 +102,11 @@
     var nowFn = typeof opts.now === "function" ? opts.now : function () { return Date.now(); };
     var locObj = opts.location || (typeof location !== "undefined" ? location : null);
     var histObj = opts.history || (typeof history !== "undefined" ? history : null);
+    var winObj = opts.window || (typeof window !== "undefined" ? window : null);
+    var matchMediaFn = typeof opts.matchMedia === "function"
+      ? opts.matchMedia
+      : (winObj && typeof winObj.matchMedia === "function" ? winObj.matchMedia.bind(winObj) : null);
+
     var view = null;
     var destroyed = false;
     var persistentNotice = null;
@@ -86,10 +117,15 @@
     var ocrReqId = 0;
     var themeReqId = 0;
     var audioInputsReqId = 0;
-    var persistedTheme = "light";
+    var persistedThemePref = "system";
+    var persistedEffectiveTheme = "light";
     var persistedThemeKnown = false;
+    var hostThemeLockedByEvent = false;
     var debounceTimer = null;
     var debounceMs = opts.debounceMs != null ? opts.debounceMs : DEFAULT_TRANSLATE_DEBOUNCE_MS;
+    var backgroundPromise = Promise.resolve();
+    var mql = null;
+    var onMediaChange = null;
 
     function cancelDebounce() {
       if (debounceTimer != null) {
@@ -124,6 +160,70 @@
       return view && typeof view.getState === "function" ? view.getState() : {};
     }
 
+    function querySystemTheme(fallback) {
+      if (mql && typeof mql.matches === "boolean") {
+        return mql.matches ? "dark" : "light";
+      }
+      if (matchMediaFn) {
+        try {
+          var q = matchMediaFn("(prefers-color-scheme: dark)");
+          if (q && typeof q.matches === "boolean") {
+            return q.matches ? "dark" : "light";
+          }
+        } catch (err) {}
+      }
+      if (fallback === "light" || fallback === "dark") return fallback;
+      var cur = getState();
+      if (cur && (cur.theme === "light" || cur.theme === "dark")) return cur.theme;
+      return "light";
+    }
+
+    function resolveEffectiveTheme(pref, explicitEffective) {
+      var normalized = normalizeThemePref(pref);
+      if (normalized === "light" || normalized === "dark") return normalized;
+      if (explicitEffective === "light" || explicitEffective === "dark") return explicitEffective;
+      return querySystemTheme();
+    }
+
+    function attachMediaListener() {
+      if (!matchMediaFn || mql) return;
+      try {
+        mql = matchMediaFn("(prefers-color-scheme: dark)");
+      } catch (err) {
+        mql = null;
+        return;
+      }
+      if (!mql) return;
+      onMediaChange = function (ev) {
+        if (destroyed) return;
+        var cur = getState();
+        var pref = normalizeThemePref(cur && cur.themePref);
+        if (pref !== "system") return;
+        var isDark = ev && typeof ev.matches === "boolean" ? ev.matches : !!mql.matches;
+        setState({ themePref: "system", theme: isDark ? "dark" : "light" });
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onMediaChange);
+      } else if (typeof mql.addListener === "function") {
+        mql.addListener(onMediaChange);
+      }
+    }
+
+    function detachMediaListener() {
+      if (!mql || !onMediaChange) return;
+      try {
+        if (typeof mql.removeEventListener === "function") {
+          mql.removeEventListener("change", onMediaChange);
+        } else if (typeof mql.removeListener === "function") {
+          mql.removeListener(onMediaChange);
+        }
+      } catch (err) {}
+      mql = null;
+      onMediaChange = null;
+    }
+
+    attachMediaListener();
+
     var setupActions = root.createSetupActions({
       client: client,
       context: context,
@@ -149,22 +249,6 @@
           getState: getState,
           isDestroyed: function () { return destroyed; },
           nonLocalMessage: function () { return nonLocalMessage(context); }
-        })
-      : null;
-
-    var ocrActions = typeof root.createOcrActions === "function"
-      ? root.createOcrActions({
-          client: client,
-          context: context,
-          setupActions: setupActions,
-          setState: setState,
-          getState: getState,
-          isDestroyed: function () { return destroyed; },
-          nonLocalMessage: function () { return nonLocalMessage(context); },
-          onInvalidateOcr: function () { ocrReqId += 1; },
-          previewDebounceMs: opts.previewDebounceMs,
-          setTimeout: opts.setTimeout,
-          clearTimeout: opts.clearTimeout
         })
       : null;
 
@@ -205,6 +289,9 @@
       return msg;
     }
 
+    /* 首屏解耦：仅阻塞快接口 OP.configGet 立即进入可交互态；
+     * OP.check、OP.history、OP.lanAccess、OP.audioInputs 四个慢/次级接口独立异步并行回填，互不阻塞且绝不覆写主题。
+     */
     function loadAll() {
       if (destroyed) return Promise.resolve();
       var reqId = ++loadReqId;
@@ -212,89 +299,55 @@
       setupActions.stopPoll();
       if (!context || !context.canCallLocal()) {
         rejectNonLocal();
+        backgroundPromise = Promise.resolve();
         return Promise.resolve();
       }
+      var curConn = getState().connection;
       setState({
-        connection: "loading",
+        connection: curConn === "connected" ? "connected" : "loading",
         connectionError: null,
         error: null,
         message: "",
         audioInputsLoading: true,
         history: { loading: true, message: null }
       });
-      var lanPromise = client.call(OP.lanAccess).then(function (data) {
-        return { ok: true, data: data };
-      }, function (err) {
-        return { ok: false, error: err };
-      });
-      var audioInputsPromise = client.call(OP.audioInputs).then(function (data) {
-        return { ok: true, data: data };
-      }, function (err) {
-        return { ok: false, error: err };
-      });
-      return Promise.all([
-        client.call(OP.check),
-        client.call(OP.configGet),
-        client.call(OP.history, { query: { limit: HISTORY_PAGE_SIZE, offset: 0 } }),
-        lanPromise,
-        audioInputsPromise
-      ]).then(function (results) {
+
+      var configPromise = client.call(OP.configGet).then(function (config) {
         if (destroyed || reqId !== loadReqId) return;
-        var mapped = root.mapReadiness(results[0]);
-        var patch = Object.assign({
+        var patch = {
           connection: "connected",
           connectionError: null,
           error: null,
           message: "",
           apiPaths: root.mapApiPaths(catalog),
-          history: root.applyHistory(results[2]),
           keywordsSaved: false,
           translateSettingsSaved: false,
           hotkeysSaved: false,
           audioInputSaved: false
-        }, root.readinessPatch(mapped));
+        };
         if (opts.pageOrigin) patch.serviceUrl = String(opts.pageOrigin);
-        root.applyConfig(patch, results[1]);
-        if (setupActions.hasInFlightThemeWrites && setupActions.hasInFlightThemeWrites()) {
+        root.applyConfig(patch, config);
+
+        if ((setupActions.hasInFlightThemeWrites && setupActions.hasInFlightThemeWrites()) || hostThemeLockedByEvent) {
           delete patch.theme;
-        } else if (patch.theme === "light" || patch.theme === "dark") {
-          persistedTheme = patch.theme;
+          delete patch.themePref;
+        } else if (patch.themePref) {
+          persistedThemePref = patch.themePref;
           persistedThemeKnown = true;
+          if (patch.themePref === "system") {
+            /* 跟随系统时优先保持 SSR / 系统实时解析出的有效主题，不强制覆写为浅色。 */
+            var curTheme = getState().theme;
+            patch.theme = querySystemTheme(curTheme);
+          } else {
+            patch.theme = patch.themePref;
+          }
+          persistedEffectiveTheme = patch.theme;
         }
         if (patch.translate_lang_pair) {
           patch.translate = { lang_pair: patch.translate_lang_pair };
           patch.ocr = { lang_pair: patch.translate_lang_pair };
         }
-        var lanResult = results[3];
-        if (lanResult && lanResult.ok) {
-          if (lanResult.data) {
-            var lanMapped = root.mapLanAccess(lanResult.data);
-            patch.lanEntries = storeLan(lanMapped);
-            patch.lanMessage = lanMapped.message || "";
-            patch.tokenMasked = lanMapped.tokenMasked;
-            patch.tokenPresent = lanMapped.tokenPresent;
-          }
-        } else if (lanResult) {
-          lanToken = null;
-          lanUrls = [];
-          patch.lanEntries = [];
-          patch.lanMessage = formatErr(lanResult.error);
-          patch.tokenMasked = "";
-          patch.tokenPresent = false;
-        }
-        var audioResult = results[4];
-        if (audioReqId === audioInputsReqId) {
-          patch.audioInputsLoading = false;
-          if (audioResult && audioResult.ok) {
-            patch.audioInputs = root.mapAudioInputs(audioResult.data);
-            patch.audioInputError = "";
-          } else if (audioResult) {
-            patch.audioInputs = null;
-            patch.audioInputError = formatErr(audioResult.error);
-          }
-        }
         setState(patch);
-        setupActions.maybeResumePoll(mapped);
       }, function (err) {
         if (destroyed || reqId !== loadReqId) return;
         var msg = formatErr(err);
@@ -303,17 +356,77 @@
           connectionError: msg,
           error: (err && err.error) ? err.error : null,
           message: (err && err.message) || "",
-          statusNotice: msg,
-          audioInputsLoading: false,
+          statusNotice: msg
+        });
+      });
+
+      var checkPromise = client.call(OP.check).then(function (check) {
+        if (destroyed || reqId !== loadReqId) return;
+        var mapped = root.mapReadiness(check);
+        setState(root.readinessPatch(mapped));
+        setupActions.maybeResumePoll(mapped);
+      }, function (err) {
+        if (destroyed || reqId !== loadReqId) return;
+        setState({ statusNotice: formatErr(err) });
+      });
+
+      var historyPromise = client.call(OP.history, { query: { limit: HISTORY_PAGE_SIZE, offset: 0 } }).then(function (payload) {
+        if (destroyed || reqId !== loadReqId) return;
+        setState({ history: root.applyHistory(payload) });
+      }, function (err) {
+        if (destroyed || reqId !== loadReqId) return;
+        setState({
           history: {
             records: [],
             total: null,
             skipped_malformed: 0,
             loading: false,
-            message: msg
+            message: formatErr(err)
           }
         });
       });
+
+      var lanPromise = client.call(OP.lanAccess).then(function (data) {
+        if (destroyed || reqId !== loadReqId) return;
+        if (data) {
+          var lanMapped = root.mapLanAccess(data);
+          setState({
+            lanEntries: storeLan(lanMapped),
+            lanMessage: lanMapped.message || "",
+            tokenMasked: lanMapped.tokenMasked,
+            tokenPresent: lanMapped.tokenPresent
+          });
+        }
+      }, function (err) {
+        if (destroyed || reqId !== loadReqId) return;
+        lanToken = null;
+        lanUrls = [];
+        setState({
+          lanEntries: [],
+          lanMessage: formatErr(err),
+          tokenMasked: "",
+          tokenPresent: false
+        });
+      });
+
+      var audioInputsPromise = client.call(OP.audioInputs).then(function (data) {
+        if (destroyed || reqId !== loadReqId || audioReqId !== audioInputsReqId) return;
+        setState({
+          audioInputsLoading: false,
+          audioInputs: root.mapAudioInputs(data),
+          audioInputError: ""
+        });
+      }, function (err) {
+        if (destroyed || reqId !== loadReqId || audioReqId !== audioInputsReqId) return;
+        setState({
+          audioInputsLoading: false,
+          audioInputs: null,
+          audioInputError: formatErr(err)
+        });
+      });
+
+      backgroundPromise = Promise.all([checkPromise, historyPromise, lanPromise, audioInputsPromise]);
+      return configPromise;
     }
 
     function currentLangPair(state, explicitPair) {
@@ -607,6 +720,33 @@
       });
     }
 
+    function clearOcr() {
+      ocrReqId += 1;
+      if (destroyed) return;
+      setState({
+        copyStatus: null,
+        copyKind: null,
+        ocr: {
+          phase: "empty",
+          fileName: "",
+          previewUrl: "",
+          imageWidth: null,
+          imageHeight: null,
+          source_lang: null,
+          target_lang: null,
+          direction_mode: null,
+          ocr_text: "",
+          text: "",
+          elapsedMs: null,
+          error: null,
+          message: "",
+          details: null,
+          copyStatus: null,
+          copyKind: null
+        }
+      });
+    }
+
     function resolveImageSlot(payload) {
       if (payload.panel === "ocr" || payload.panel === "translate") return payload.panel;
       if (getState().activePanel === "ocr") return "ocr";
@@ -624,11 +764,11 @@
       }
       var mode = slot === "translate"
         ? "translate"
-        : (payload.mode === "translate"
-            ? "translate"
-            : (payload.mode === "raw"
-                ? "raw"
-                : ((state.ocr && state.ocr.mode === "translate") ? "translate" : "raw")));
+        : (payload.mode === "raw"
+            ? "raw"
+            : (payload.mode === "translate"
+                ? "translate"
+                : ((state.ocr && state.ocr.mode === "raw") ? "raw" : "translate")));
       var langPair = mode === "translate"
         ? String(
             payload.lang_pair ||
@@ -637,9 +777,6 @@
               : currentLangPair(state))
           )
         : null;
-
-      var hasDraftParams = slot === "ocr" && payload.preprocess_params != null;
-      var runKind = hasDraftParams ? "draft" : "chain";
 
       function setSlotError(errObj, blocked) {
         var patch = { copyStatus: null, copyKind: null };
@@ -654,8 +791,7 @@
             direction_mode: null,
             ocr_text: "",
             text: "",
-            ocr_meta: null,
-            lastRunKind: runKind,
+            elapsedMs: null,
             error: (errObj && errObj.error) || "ocr_failed",
             message: (errObj && errObj.message) || "",
             details: (errObj && errObj.details) != null ? errObj.details : null,
@@ -710,8 +846,7 @@
             direction_mode: null,
             ocr_text: "",
             text: "",
-            ocr_meta: null,
-            lastRunKind: runKind,
+            elapsedMs: null,
             error: null,
             message: "",
             details: null,
@@ -749,14 +884,6 @@
       if (mode === "translate" && langPair) {
         form.append("lang_pair", langPair);
       }
-      if (hasDraftParams) {
-        form.append(
-          "preprocess_params",
-          typeof payload.preprocess_params === "string"
-            ? payload.preprocess_params
-            : JSON.stringify(payload.preprocess_params)
-        );
-      }
       var filename = (file && file.name) || "clipboard-image.png";
       if (file instanceof Blob || (typeof File !== "undefined" && file instanceof File)) {
         form.append("image", file, filename);
@@ -782,8 +909,7 @@
               direction_mode: (res && res.direction_mode) || null,
               ocr_text: rawOcr,
               text: usedMode === "raw" ? "" : ((res && res.text) || ""),
-              ocr_meta: (res && res.ocr_meta) != null ? res.ocr_meta : null,
-              lastRunKind: runKind,
+              elapsedMs: elapsed,
               error: null,
               message: "",
               details: null,
@@ -972,30 +1098,35 @@
     function toggleTheme(payload) {
       if (destroyed) return Promise.resolve(null);
       var curState = getState();
-      var next = payload && payload.theme === "dark" ? "dark" : "light";
-      var fallbackPrev = (curState.theme === "light" || curState.theme === "dark") && curState.theme !== next
-        ? curState.theme
-        : (next === "dark" ? "light" : "dark");
+      var nextPref = normalizeThemePref(payload && payload.theme);
+      var nextEff = resolveEffectiveTheme(nextPref, payload && payload.effective);
+      var fallbackPrevPref = normalizeThemePref(curState.themePref);
+      var fallbackPrevEff = curState.theme === "dark" ? "dark" : "light";
       var reqId = ++themeReqId;
-      if (curState.theme !== next) {
-        setState({ theme: next });
+      hostThemeLockedByEvent = false;
+      if (curState.themePref !== nextPref || curState.theme !== nextEff) {
+        setState({ themePref: nextPref, theme: nextEff });
       }
       if (!context || !context.canCallLocal() || curState.connection !== "connected") {
         return Promise.resolve(null);
       }
       var isCurrent = function () { return !destroyed && reqId === themeReqId; };
       return setupActions.saveConfig(
-        { ui_theme: next },
-        {},
+        { ui_theme: nextPref },
+        nextPref === "system" ? { theme: nextEff } : {},
         {
           isCurrent: isCurrent,
           onError: function (errPatch) {
-            errPatch.theme = persistedThemeKnown ? persistedTheme : fallbackPrev;
+            var rbPref = persistedThemeKnown ? persistedThemePref : fallbackPrevPref;
+            var rbEffFallback = persistedThemeKnown ? persistedEffectiveTheme : fallbackPrevEff;
+            errPatch.themePref = rbPref;
+            errPatch.theme = rbPref === "system" ? querySystemTheme(rbEffFallback) : rbPref;
           }
         }
       ).then(function (config) {
-        if (isCurrent() && config && (config.ui_theme === "light" || config.ui_theme === "dark")) {
-          persistedTheme = config.ui_theme;
+        if (isCurrent() && config && (config.ui_theme === "system" || config.ui_theme === "light" || config.ui_theme === "dark")) {
+          persistedThemePref = config.ui_theme;
+          persistedEffectiveTheme = config.ui_theme === "system" ? nextEff : config.ui_theme;
           persistedThemeKnown = true;
         }
         return config;
@@ -1004,9 +1135,34 @@
       });
     }
 
+    function applyHostTheme(pref, effective) {
+      if (destroyed) return;
+      var nextPref = normalizeThemePref(pref);
+      var nextEff = resolveEffectiveTheme(nextPref, effective);
+      themeReqId += 1;
+      persistedThemePref = nextPref;
+      persistedEffectiveTheme = nextEff;
+      persistedThemeKnown = true;
+      hostThemeLockedByEvent = true;
+      setState({ themePref: nextPref, theme: nextEff });
+    }
+
+    function navigate(route) {
+      if (destroyed) return false;
+      var panel = routeToPanel(route);
+      if (view && typeof view.setPanel === "function") {
+        view.setPanel(panel);
+      } else {
+        setState({ activePanel: panel });
+        syncUrlForPanel(panel);
+      }
+      return true;
+    }
+
     function destroy() {
       destroyed = true;
       cancelDebounce();
+      detachMediaListener();
       loadReqId += 1;
       translateReqId += 1;
       ocrReqId += 1;
@@ -1016,16 +1172,14 @@
       if (logsActions && typeof logsActions.destroy === "function") {
         logsActions.destroy();
       }
-      if (ocrActions && typeof ocrActions.destroy === "function") {
-        ocrActions.destroy();
-      }
     }
 
-    var hooks = Object.assign({}, setupActions.hooks, logsActions ? logsActions.hooks : {}, ocrActions ? ocrActions.hooks : {}, {
+    var hooks = Object.assign({}, setupActions.hooks, logsActions ? logsActions.hooks : {}, {
       onTranslateInput: function (payload) { return handleTranslateInput(payload); },
       onTranslateText: function (payload) { return translateText(payload); },
       onSwapDirection: function (payload) { return swapDirection(payload); },
       onClearTranslate: function () { return clearTranslate(); },
+      onClearOcr: function () { return clearOcr(); },
       onSubmitImage: function (payload) { return submitImage(payload); },
       onCopy: function (payload) { return copy(payload); },
       onRefreshHistory: function () { return refreshHistory(); },
@@ -1055,6 +1209,8 @@
       loadAll: loadAll,
       saveConfig: setupActions.saveConfig,
       setPersistentNotice: setPersistentNotice,
+      applyHostTheme: applyHostTheme,
+      navigate: navigate,
       destroy: destroy,
       _debug: {
         getLanToken: function () { return lanToken; },
@@ -1062,8 +1218,9 @@
         isDestroyed: function () { return destroyed; },
         polling: function () { return setupActions.isPolling(); },
         debouncePending: function () { return debounceTimer != null; },
-        previewDebouncePending: function () { return !!(ocrActions && ocrActions._debug && ocrActions._debug.previewDebouncePending()); },
-        getOcrReqId: function () { return ocrReqId; }
+        whenBackgroundIdle: function () { return backgroundPromise; },
+        getOcrReqId: function () { return ocrReqId; },
+        hasMediaListener: function () { return !!(mql && onMediaChange); }
       }
     };
   }

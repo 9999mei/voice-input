@@ -57,11 +57,13 @@ const removedFiles = [
   "setup.html",
   "css/setup.css",
   "js/setup.js",
-  "js/business/setup-controller.js"
+  "js/business/setup-controller.js",
+  "js/ocr-presets.js",
+  "js/business/ocr-actions.js"
 ];
 const leftoverRemoved = removedFiles.filter((rel) => fs.existsSync(path.join(v3, rel)));
-if (leftoverRemoved.length) fail("仍存在已废弃的 Web 浮层或旧独立设置页文件：" + leftoverRemoved.join(", "));
-else pass("已清理全部废弃 Web 浮层与旧独立设置页文件");
+if (leftoverRemoved.length) fail("仍存在已废弃的 Web 浮层、旧独立设置页或旧 OCR 预处理预设文件：" + leftoverRemoved.join(", "));
+else pass("已清理全部废弃 Web 浮层、旧独立设置页与旧 OCR 预处理预设文件");
 
 const forbidden = [
   [/\bfetch\s*\(/, "fetch("],
@@ -129,9 +131,15 @@ for (const name of expectedHtml) {
   if (!/css\/theme\.css/.test(text)) fail(name + " 未引用共享 theme.css");
   if (!/js\/defaults\.js/.test(text)) fail(name + " 未引用共享 defaults.js");
   if (!/__V3_HOOKS__/.test(text)) fail(name + " 未提供 hooks 注入点");
-  if (!/<html[^>]*data-theme=["']light["']/.test(text)) fail(name + ' 未声明统一 Studio C 默认 data-theme="light"');
+  if (!/<html[^>]*data-theme=["'](?:light|dark)["']/.test(text)) fail(name + " 未声明默认 data-theme 属性");
+  if (name === "index.html" && !/<html[^>]*data-theme-pref=["']system["']/.test(text)) {
+    fail(name + ' 未声明三态默认 data-theme-pref="system"');
+  }
+  if (name === "voice.html" && /data-theme-pref/.test(text)) {
+    fail(name + " 局域网页不应绑定桌面私有三态主题属性 data-theme-pref");
+  }
 }
-pass("两页（index / voice）均引用共享主题与默认状态、声明 data-theme=light 并预留 hooks 注入");
+pass("两页（index / voice）均引用共享主题与默认状态；index 声明三态 data-theme-pref=system，voice 保持独立静态页");
 
 const faviconFailures = [];
 for (const name of expectedHtml) {
@@ -365,9 +373,6 @@ const overflowGuardChecks = [
   { file: "studio.css", rules: studioRules, selector: ".empty", expect: { "overflow-wrap": "anywhere" } },
   { file: "studio.css", rules: studioRules, selector: ".studio-panel", expect: { "min-width": "0" } },
   { file: "studio.css", rules: studioRules, selector: ".setup-section", expect: { "min-width": "0" } },
-  { file: "studio.css", rules: studioRules, selector: ".preset-name", expect: { "overflow-wrap": "anywhere" } },
-  { file: "studio.css", rules: studioRules, selector: ".save-err", expect: { "overflow-wrap": "anywhere" } },
-  { file: "studio.css", rules: studioRules, selector: ".presets-err-bar", expect: { "overflow-wrap": "anywhere" } },
   {
     file: "studio.css",
     rules: studioRules,
@@ -540,12 +545,15 @@ hasAll("UtteranceSource", sourceEnums);
 hasAll("HistoryPolish", polishEnums);
 hasAll("ProductEventType", eventEnums);
 
-for (const field of ["stable_text", "tail_text", "raw_text", "final_text", "ocr_text", "ocr_meta", "ocr_preprocess_presets", "polish_enabled", "custom_keywords", "translate_lang_pair", "translate_auto_enabled", "log_max_lines", "lang_pair", "source_lang", "direction_mode", "hotkey_voice", "hotkey_screenshot", "hotkey_ocr", "hotkey_repeat", "hotkey_annotate", "ui_theme", "audio_input_device", "job_id", "delivery_unknown"]) {
+const installStepEnums = new Set(schemas.InstallStepKind.enum);
+hasAll("InstallStepKind", installStepEnums);
+
+for (const field of ["stable_text", "tail_text", "raw_text", "final_text", "ocr_text", "nmt_download", "models_present", "polish_enabled", "custom_keywords", "translate_lang_pair", "translate_auto_enabled", "log_max_lines", "lang_pair", "source_lang", "direction_mode", "hotkey_voice", "hotkey_screenshot", "hotkey_ocr", "hotkey_repeat", "hotkey_annotate", "ui_theme", "audio_input_device", "job_id", "delivery_unknown"]) {
   if (!prodText.includes(field)) fail("生产代码未使用契约字段 " + field);
 }
-pass("关键契约字段（含 ocr_preprocess_presets / ocr_meta / log_max_lines / ui_theme / audio_input_device / translate_lang_pair / translate_auto_enabled / 方向字段与五热键）已在界面层出现");
+pass("关键契约字段（含 nmt_download / models_present / log_max_lines / ui_theme / audio_input_device / translate_lang_pair / translate_auto_enabled / 方向字段与五热键）已在界面层出现");
 
-/* 反向守卫：static/v3/ 全量生产源码与生成快照严禁残留已删除旧字段 translate_target_lang、废弃 aboutText/.setup-about 与废弃旧 OCR 预览样式类 */
+/* 反向守卫：static/v3/ 全量生产源码与生成快照严禁残留已删除旧字段与旧 OCR/Tesseract 代码 */
 function stripSourceComments(filePath, raw) {
   if (filePath.endsWith(".json")) return raw;
   if (filePath.endsWith(".html")) return raw.replace(/<!--[\s\S]*?-->/g, "");
@@ -554,16 +562,26 @@ function stripSourceComments(filePath, raw) {
 const legacyTargetLangHits = [];
 const legacyAboutHits = [];
 const legacyOcrCssHits = [];
+const legacyOcrChainHits = [];
+const legacyTesseractHits = [];
 for (const file of files) {
-  const code = stripSourceComments(file, fs.readFileSync(file, "utf8"));
+  const raw = fs.readFileSync(file, "utf8");
+  const code = stripSourceComments(file, raw);
+  const rel = path.relative(repo, file);
   if (/\btranslate_target_lang\b/.test(code)) {
-    legacyTargetLangHits.push(path.relative(repo, file));
+    legacyTargetLangHits.push(rel);
   }
   if (/\baboutText\b|\.setup-about\b/.test(code)) {
-    legacyAboutHits.push(path.relative(repo, file));
+    legacyAboutHits.push(rel);
   }
-  if (/\.ocr-preview-wrap\b|\.ocr-preview-img\b|\.ocr-mode-group\b/.test(code)) {
-    legacyOcrCssHits.push(path.relative(repo, file));
+  if (/\.ocr-preview-wrap\b|\.ocr-preview-img\b|\.ocr-mode-group\b|\.tuner-section\b|\.preset-row\b/.test(code)) {
+    legacyOcrCssHits.push(rel);
+  }
+  if (/\bocr-presets\b|\bocr_preprocess_presets\b|\bocr_preprocess_starter_templates\b|\bocr_meta\b|\bocr_preview\b|\/api\/v1\/ocr\/preview|\bocr_language_missing\b/.test(code)) {
+    legacyOcrChainHits.push(rel);
+  }
+  if (!isGeneratedSnapshot(file) && /\btesseract\b/i.test(raw)) {
+    legacyTesseractHits.push(rel);
   }
 }
 if (legacyTargetLangHits.length) {
@@ -577,12 +595,22 @@ if (legacyAboutHits.length) {
   pass("static/v3/ 生产源码已彻底清除已废弃 aboutText 与 .setup-about（零出现反向守卫）");
 }
 if (legacyOcrCssHits.length) {
-  fail("static/v3/ 生产源码仍残留废弃 OCR 样式类（.ocr-preview-wrap / .ocr-preview-img / .ocr-mode-group）：" + legacyOcrCssHits.join(", "));
+  fail("static/v3/ 生产源码仍残留废弃 OCR 样式类：" + legacyOcrCssHits.join(", "));
 } else {
-  pass("static/v3/ 生产源码已彻底清除废弃 OCR 样式类（.ocr-preview-wrap / .ocr-preview-img / .ocr-mode-group）");
+  pass("static/v3/ 生产源码已彻底清除废弃 OCR 与预处理预设样式类");
+}
+if (legacyOcrChainHits.length) {
+  fail("static/v3/ 仍残留已删除的 OCR 预处理预设或预览链路符号：" + legacyOcrChainHits.join(", "));
+} else {
+  pass("static/v3/ 已彻底清除 ocr-presets / ocr_preprocess_presets / ocr_meta / ocr_preview / ocr_language_missing");
+}
+if (legacyTesseractHits.length) {
+  fail("static/v3/ 生产源码仍残留 Tesseract 文本或引用：" + legacyTesseractHits.join(", "));
+} else {
+  pass("static/v3/ 生产源码已彻底清除 Tesseract 残留");
 }
 
-for (const panelFile of ["js/ocr-presets.js", "js/ocr-panel.js", "js/logs-panel.js", "js/about-panel.js"]) {
+for (const panelFile of ["js/ocr-panel.js", "js/logs-panel.js", "js/about-panel.js"]) {
   const fullPanelPath = path.join(v3, panelFile);
   const panelCode = stripSourceComments(fullPanelPath, fs.readFileSync(fullPanelPath, "utf8"));
   if (/\binnerHTML\b/.test(panelCode)) {
@@ -590,37 +618,28 @@ for (const panelFile of ["js/ocr-presets.js", "js/ocr-panel.js", "js/logs-panel.
   }
 }
 if (!failures.some((m) => m.includes("innerHTML"))) {
-  pass("ocr-presets.js / ocr-panel.js / logs-panel.js / about-panel.js 严格零 innerHTML（纯 DOM 渲染）");
+  pass("ocr-panel.js / logs-panel.js / about-panel.js 严格零 innerHTML（纯 DOM 渲染）");
 }
 
-/* 单源守卫：起步模板默认参数严禁复制到 labels.js / ocr-presets.js / ocr-panel.js，且不含 Canvas 演示文案 */
 const labelsCode = stripSourceComments(path.join(v3, "js/labels.js"), labels);
-const ocrPresetsPath = path.join(v3, "js/ocr-presets.js");
-const ocrPresetsCode = stripSourceComments(ocrPresetsPath, fs.readFileSync(ocrPresetsPath, "utf8"));
+const domPath = path.join(v3, "js/dom.js");
+const domCode = stripSourceComments(domPath, fs.readFileSync(domPath, "utf8"));
 const ocrPanelPath = path.join(v3, "js/ocr-panel.js");
 const ocrPanelJs = fs.readFileSync(ocrPanelPath, "utf8");
 const ocrPanelCode = stripSourceComments(ocrPanelPath, ocrPanelJs);
-const starterDupRe = /\bdark_invert\b|\blow_contrast\b|\bstrong_binary\b/;
-if (starterDupRe.test(labelsCode) || starterDupRe.test(ocrPresetsCode) || starterDupRe.test(ocrPanelCode)) {
-  fail("labels.js / ocr-presets.js / ocr-panel.js 违规复制了后端起步模板参数（dark_invert / low_contrast / strong_binary）");
+if (/Canvas\s*演示|模板内以\s*Canvas|<canvas\b/i.test(ocrPanelCode)) {
+  fail("ocr-panel.js 残留模板 Canvas 演示代码或文案");
 } else {
-  pass("labels.js / ocr-presets.js / ocr-panel.js 未复制后端起步模板参数（单源来自 state.ocrStarterTemplates）");
-}
-if (/Canvas\s*演示|模板内以\s*Canvas|<canvas\b/i.test(ocrPanelCode) || /Canvas\s*演示|模板内以\s*Canvas|<canvas\b/i.test(ocrPresetsCode)) {
-  fail("ocr-presets.js 或 ocr-panel.js 残留模板 Canvas 演示代码或文案");
-} else {
-  pass("ocr-presets.js 与 ocr-panel.js 已移除模板 Canvas 演示，仅以 <img> 展示后端同源预览图");
+  pass("ocr-panel.js 无模板 Canvas 演示，以 <img> 展示本地原图");
 }
 if (
-  !ocrPanelCode.includes("onRequestPreprocessPreview") ||
   !ocrPanelCode.includes("onSubmitImage") ||
-  !ocrPanelCode.includes("onSaveOcrPresets") ||
   !ocrPanelCode.includes("onClearOcr") ||
   !ocrPanelCode.includes("onCopy")
 ) {
-  fail("ocr-panel.js 缺少必需回调（onRequestPreprocessPreview / onSubmitImage / onSaveOcrPresets / onClearOcr / onCopy）");
+  fail("ocr-panel.js 缺少必需回调（onSubmitImage / onClearOcr / onCopy）");
 } else {
-  pass("ocr-panel.js 具备全部 OCR 预览、识别、预设持久化、清除与复制回调");
+  pass("ocr-panel.js 具备全部图译识别、清除与复制回调");
 }
 
 const indexHtml = fs.readFileSync(path.join(v3, "index.html"), "utf8");
@@ -628,38 +647,46 @@ if (
   !/css\/studio\.css/.test(indexHtml) ||
   !/js\/confirm\.js/.test(indexHtml) ||
   !/js\/setup-panel\.js/.test(indexHtml) ||
-  !/js\/ocr-presets\.js/.test(indexHtml) ||
   !/js\/ocr-panel\.js/.test(indexHtml) ||
   !/js\/logs-panel\.js/.test(indexHtml) ||
   !/js\/about-panel\.js/.test(indexHtml) ||
   !/js\/home\.js/.test(indexHtml) ||
   !/js\/business\/setup-actions\.js/.test(indexHtml) ||
   !/js\/business\/logs-actions\.js/.test(indexHtml) ||
-  !/js\/business\/ocr-actions\.js/.test(indexHtml) ||
   !/js\/business\/home-controller\.js/.test(indexHtml) ||
-  !/data-page=["']home["']/.test(indexHtml)
+  !/data-page=["']home["']/.test(indexHtml) ||
+  /ocr-presets\.js|ocr-actions\.js/.test(indexHtml)
 ) {
-  fail("index.html 未正确挂载方案 C 统一工作台脚本与样式（含 confirm / ocr-presets / ocr-panel / logs-panel / about-panel / logs-actions / ocr-actions）");
-} else pass("index.html 已加载 studio.css / confirm.js / setup-panel.js / ocr-presets.js / ocr-panel.js / logs-panel.js / about-panel.js / home.js / setup-actions.js / logs-actions.js / ocr-actions.js / home-controller.js / bootstrap(home)");
+  fail("index.html 未正确挂载方案 A 统一工作台脚本与样式，或仍引用已删除的 ocr-presets.js / ocr-actions.js");
+} else pass("index.html 已加载 studio.css / confirm.js / setup-panel.js / ocr-panel.js / logs-panel.js / about-panel.js / home.js / setup-actions.js / logs-actions.js / home-controller.js / bootstrap(home)");
 if (!/hotkey-capture\.js[\s\S]*js\/setup-panel\.js[\s\S]*js\/home\.js/.test(indexHtml)) {
   fail("index.html 未按 hotkey-capture.js → setup-panel.js → home.js 顺序加载");
 } else pass("index.html 先加载 hotkey-capture.js 再加载 setup-panel.js 与 home.js");
-if (!/js\/labels\.js[\s\S]*js\/confirm\.js[\s\S]*js\/ocr-presets\.js[\s\S]*js\/ocr-panel\.js[\s\S]*js\/logs-panel\.js[\s\S]*js\/about-panel\.js[\s\S]*js\/home\.js[\s\S]*js\/business\/logs-actions\.js[\s\S]*js\/business\/ocr-actions\.js[\s\S]*js\/business\/home-controller\.js/.test(indexHtml)) {
-  fail("index.html 未按 labels.js → confirm.js → ocr-presets.js → ocr-panel.js → logs-panel.js → about-panel.js → home.js → logs-actions.js → ocr-actions.js → home-controller.js 顺序加载");
-} else pass("index.html 按 labels.js → confirm.js → ocr-presets.js → ocr-panel.js → logs-panel.js → about-panel.js → home.js → logs-actions.js → ocr-actions.js → home-controller.js 依赖顺序加载");
-const ocrActionsCode = stripSourceComments(path.join(v3, "js/business/ocr-actions.js"), fs.readFileSync(path.join(v3, "js/business/ocr-actions.js"), "utf8"));
-if (!ocrActionsCode.includes("ocr_preview_api_v1_ocr_preview_post")) {
-  fail("ocr-actions.js 未引用冻结 operationId：ocr_preview_api_v1_ocr_preview_post");
-} else pass("ocr-actions.js 通过冻结 operationId（ocr_preview_api_v1_ocr_preview_post）派生预览接口");
+if (!/js\/dom\.js[\s\S]*js\/labels\.js[\s\S]*js\/confirm\.js[\s\S]*js\/ocr-panel\.js[\s\S]*js\/logs-panel\.js[\s\S]*js\/about-panel\.js[\s\S]*js\/home\.js[\s\S]*js\/business\/logs-actions\.js[\s\S]*js\/business\/home-controller\.js/.test(indexHtml)) {
+  fail("index.html 未按 dom.js → labels.js → confirm.js → ocr-panel.js → logs-panel.js → about-panel.js → home.js → logs-actions.js → home-controller.js 顺序加载");
+} else pass("index.html 按 dom.js → labels.js → confirm.js → ocr-panel.js → logs-panel.js → about-panel.js → home.js → logs-actions.js → home-controller.js 依赖顺序加载");
+
+const setupActionsCode = stripSourceComments(path.join(v3, "js/business/setup-actions.js"), fs.readFileSync(path.join(v3, "js/business/setup-actions.js"), "utf8"));
+if (!setupActionsCode.includes("setup_nmt_download_api_setup_nmt_download_post")) {
+  fail("setup-actions.js 未引用冻结 operationId：setup_nmt_download_api_setup_nmt_download_post");
+} else pass("setup-actions.js 通过冻结 operationId（setup_nmt_download_api_setup_nmt_download_post）派生 NMT 独立下载接口");
+
+const bootstrapCode = stripSourceComments(path.join(v3, "js/business/bootstrap.js"), fs.readFileSync(path.join(v3, "js/business/bootstrap.js"), "utf8"));
+if (!bootstrapCode.includes("__v3Navigate") || !bootstrapCode.includes("__v3ApplyTheme")) {
+  fail("bootstrap.js 未同步注册主窗桥接钩子 __v3Navigate / __v3ApplyTheme");
+} else pass("bootstrap.js 解析期同步注册主窗桥接钩子 __v3Navigate 与 __v3ApplyTheme");
+
 const redundantHomeScripts = [
   "js/business/job-id.js",
   "js/business/sse.js",
   "js/business/audio.js",
-  "js/business/platform.js"
+  "js/business/platform.js",
+  "js/ocr-presets.js",
+  "js/business/ocr-actions.js"
 ];
 const leftoverHomeScripts = redundantHomeScripts.filter((src) => indexHtml.includes(src));
-if (leftoverHomeScripts.length) fail("index.html 仍加载未使用的冗余脚本：" + leftoverHomeScripts.join(", "));
-else pass("index.html 已清理未使用的 4 个冗余脚本（保留已挂载的 confirm.js）");
+if (leftoverHomeScripts.length) fail("index.html 仍加载未使用或已废弃脚本：" + leftoverHomeScripts.join(", "));
+else pass("index.html 已清理全部未使用及废弃脚本（含 ocr-presets.js / ocr-actions.js）");
 
 const homeJs = fs.readFileSync(path.join(v3, "js/home.js"), "utf8");
 if (
@@ -673,7 +700,7 @@ if (
   !homeJs.includes("onToggleTheme")
 ) {
   fail("home.js 缺少翻译框（输入/提交/互换/清空/语言对）、图片 OCR、复制或主题切换回调");
-} else pass("home.js 提供翻译框完整回调（输入/提交/互换/清空/语言对）、图片 OCR、复制与主题切换回调");
+} else pass("home.js 提供翻译框完整回调（输入/提交/互换/清空/语言对）、图片 OCR、复制与三态主题切换回调");
 if (/\/setup/.test(homeJs)) {
   fail("home.js 仍含 /setup 外链跳转");
 } else pass("home.js 无 /setup 外链跳转，设置为页内面板");
@@ -686,9 +713,9 @@ const homeCode = stripSourceComments(path.join(v3, "js/home.js"), homeJs);
 if (/\bfunction\s+formatUiError\b/.test(homeCode) || /\bfunction\s+formatUiError\b/.test(ocrPanelCode) || !/\bfunction\s+formatUiError\b/.test(labelsCode)) {
   fail("formatUiError 未单源定义于 labels.js（home.js 或 ocr-panel.js 存在重复定义）");
 } else pass("formatUiError 单源定义于 labels.js，home.js 与 ocr-panel.js 共用");
-if (/\bfunction\s+extractImageFile\b/.test(homeCode) || /\bfunction\s+extractImageFile\b/.test(ocrPanelCode) || !/\bfunction\s+extractImageFile\b/.test(ocrPresetsCode)) {
-  fail("extractImageFile 未单源定义于 ocr-presets.js（home.js 或 ocr-panel.js 存在重复定义）");
-} else pass("extractImageFile 单源定义于 ocr-presets.js，home.js 与 ocr-panel.js 共用");
+if (/\bfunction\s+extractImageFile\b/.test(homeCode) || /\bfunction\s+extractImageFile\b/.test(ocrPanelCode) || !/\bfunction\s+extractImageFile\b/.test(domCode)) {
+  fail("extractImageFile 未单源定义于 dom.js（home.js 或 ocr-panel.js 存在重复定义）");
+} else pass("extractImageFile 单源定义于 dom.js，home.js 与 ocr-panel.js 共用");
 const homeErrMatch = homeCode.match(/phase === "error"\)\s*\{[\s\S]*?(?=\}\s*else\b)/g) || [];
 const ocrErrMatch = ocrPanelCode.match(/phase === "error"\)\s*\{[\s\S]*?(?=\}\s*else\b)/g) || [];
 if (
@@ -731,15 +758,15 @@ function collectLoadingBlocks(src, selectorRe) {
 }
 const indetProgressRe = /className\s*:\s*["'](?:[^"']*\bprogress\b[^"']*\bindeterminate\b|[^"']*\bindeterminate\b[^"']*\bprogress\b)[^"']*["']/;
 const homeLoadingHits = collectLoadingBlocks(homeCode, /className\s*:\s*["']box-loading["']/g);
-const ocrLoadingHits = collectLoadingBlocks(ocrPanelCode, /className\s*:\s*["'](?:box-loading|ocr-canvas-overlay)["']/g);
+const ocrLoadingHits = collectLoadingBlocks(ocrPanelCode, /className\s*:\s*["']box-loading["']/g);
 const homeLoadingBad = homeLoadingHits.filter((block) => !indetProgressRe.test(block));
 const ocrLoadingBad = ocrLoadingHits.filter((block) => !indetProgressRe.test(block));
-if (homeLoadingHits.length < 1 || ocrLoadingHits.length < 2) {
-  fail("home.js 或 ocr-panel.js 未找到全部加载块（home=" + homeLoadingHits.length + " 需≥1，ocr-panel=" + ocrLoadingHits.length + " 需≥2）");
+if (homeLoadingHits.length < 1 || ocrLoadingHits.length < 1) {
+  fail("home.js 或 ocr-panel.js 未找到全部加载块（home=" + homeLoadingHits.length + " 需≥1，ocr-panel=" + ocrLoadingHits.length + " 需≥1）");
 } else if (homeLoadingBad.length > 0 || ocrLoadingBad.length > 0) {
   fail("home.js 或 ocr-panel.js 存在未使用单源 progress indeterminate 类的加载块（homeBad=" + homeLoadingBad.length + ", ocrBad=" + ocrLoadingBad.length + "）");
 } else {
-  pass("home.js（" + homeLoadingHits.length + " 处）与 ocr-panel.js（" + ocrLoadingHits.length + " 处：预览遮罩+识别加载）全部加载块均使用单源 progress indeterminate 类");
+  pass("home.js（" + homeLoadingHits.length + " 处）与 ocr-panel.js（" + ocrLoadingHits.length + " 处）全部加载块均使用单源 progress indeterminate 类");
 }
 
 const voiceJs = fs.readFileSync(path.join(v3, "js/voice.js"), "utf8");

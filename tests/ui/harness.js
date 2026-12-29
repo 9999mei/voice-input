@@ -17,8 +17,6 @@
     const swapCalls = [];
     const clearCalls = [];
     const imageSubmits = [];
-    const ocrPreviewRequests = [];
-    const ocrPresetSaves = [];
     let ocrClearCalls = 0;
     const themes = [];
     const panels = [];
@@ -49,8 +47,6 @@
       onSwapDirection: function (payload) { swapCalls.push(payload); },
       onClearTranslate: function () { clearCalls.push("clear"); },
       onSubmitImage: function (payload) { imageSubmits.push(payload); },
-      onRequestPreprocessPreview: function (payload) { ocrPreviewRequests.push(payload); },
-      onSaveOcrPresets: function (payload) { ocrPresetSaves.push(payload); },
       onClearOcr: function () { ocrClearCalls += 1; },
       onToggleTheme: function (payload) { themes.push(payload); },
       onSelectPanel: function (payload) { panels.push(payload); },
@@ -61,6 +57,7 @@
       onChangeAudioInput: function (val) { audioInputChanges.push(val); },
       onRefreshAudioInputs: function () { audioInputRefreshes += 1; },
       onInstallAll: function () { setupActions.push("install-all"); },
+      onDownloadNmt: function () { setupActions.push("download-nmt"); },
       onRetryComponent: function (name) { setupActions.push("retry:" + name); },
       onToggleAutostart: function (enabled) { setupActions.push("autostart:" + enabled); },
       onSelectLogSource: function (payload) { logSourceSelects.push(payload); },
@@ -73,27 +70,49 @@
       onRefreshAbout: function () { aboutRefreshes += 1; }
     };
 
-    /* ---------- 1. 方案 C 统一工作台 (#home-root：7 面板 + 内置 6 标签设置) ---------- */
+    function clickThemePref(rootEl, pref) {
+      const btn = rootEl.querySelector('button[data-action="set-theme"][data-theme-pref="' + pref + '"]');
+      if (btn) btn.click();
+      return btn;
+    }
+
+    /* ---------- 1. 方案 A 统一工作台 (#home-root：7 面板 + 三态主题分段器 + 内置 6 标签设置) ---------- */
     const homeRoot = document.getElementById("home-root");
     const home = V3.home.mount(homeRoot, {}, hooks);
     const homeInitText = homeRoot.innerText;
-    const initThemeBadge = homeRoot.querySelector('button[data-action="toggle-theme"] .badge');
+    const themeStateHint = homeRoot.querySelector('[data-role="theme-state-hint"]');
+    const themeRadioBtns = Array.prototype.slice.call(homeRoot.querySelectorAll('button[data-action="set-theme"][data-theme-pref]'));
     assert(
-      document.documentElement.dataset.theme === "light" && home.getState().theme === "light",
-      "主页首次挂载默认亮色主题（data-theme=light）"
+      document.documentElement.dataset.theme === "light"
+        && document.documentElement.dataset.themePref === "system"
+        && home.getState().theme === "light"
+        && home.getState().themePref === "system",
+      "主页首次挂载读取 SSR/默认属性（data-theme=light, data-theme-pref=system）"
     );
     assert(
-      !!initThemeBadge && initThemeBadge.textContent === "浅色",
-      "主页首次挂载主题徽章默认显示浅色"
+      themeRadioBtns.length === 3
+        && themeRadioBtns.map(function (b) { return b.dataset.themePref; }).join(",") === "system,light,dark"
+        && themeRadioBtns[0].getAttribute("aria-checked") === "true"
+        && !!themeStateHint && themeStateHint.textContent === "系统 · 浅色",
+      "侧栏渲染方案 A 三态主题分段器（system/light/dark）且默认选中跟随系统"
     );
-    home.setState({ theme: "unknown" });
+    home.setState({ themePref: "unknown", theme: "unknown" });
     assert(
-      document.documentElement.dataset.theme === "light" && home.getState().theme === "light" && initThemeBadge.textContent === "浅色",
-      "未知 theme 值归一化回默认亮色（light / 浅色）"
+      document.documentElement.dataset.theme === "light"
+        && document.documentElement.dataset.themePref === "system"
+        && home.getState().theme === "light"
+        && home.getState().themePref === "system",
+      "未知 themePref/theme 值安全归一化为 system / light"
     );
     assert(homeInitText.indexOf("Voice Studio") !== -1, "主页展示 Voice Studio 品牌栏");
     assert(homeInitText.indexOf("未连接") !== -1, "主页默认显示未连接");
-    assert(homeInitText.indexOf("Qwen3-ASR-1.7B") !== -1 && homeInitText.indexOf("qwen3.5:4b") !== -1, "主页侧栏展示两个固定模型");
+    assert(
+      homeInitText.indexOf("RapidOCR") !== -1
+        && homeInitText.indexOf("本地 NMT") !== -1
+        && homeInitText.indexOf("Qwen3-ASR-1.7B") !== -1
+        && homeInitText.indexOf("qwen3.5:4b") !== -1,
+      "主页侧栏展示四项本地引擎/模型状态（RapidOCR / 本地 NMT / ASR / 4B）"
+    );
     assert(!!homeRoot.querySelector('kbd[data-hotkey-badge="hotkey_ocr"]'), "主页侧栏展示第四热键 hotkey_ocr");
     assert(!!homeRoot.querySelector('kbd[data-hotkey-badge="hotkey_annotate"]'), "主页侧栏展示第五热键 hotkey_annotate");
     assert(!homeRoot.querySelector('a[href="/setup"]'), "主页侧栏无 /setup 跳页外链");
@@ -148,14 +167,17 @@
     homeRoot.querySelector('.setup-tabs button[data-tab="sys"]').click();
     assert(homeRoot.querySelector('[data-panel-view="setup"]').innerText.indexOf("尚未读取平台能力") !== -1, "系统检测未读取时声明尚未读取");
 
-    const themeBeforeSetup = document.documentElement.dataset.theme;
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    clickThemePref(homeRoot, "dark");
     assert(
-      document.documentElement.dataset.theme !== themeBeforeSetup && home.getPanel() === "setup" && themes.length === 1,
-      "在 setup 面板下切换主题同步改 data-theme 且停留在当前面板"
+      document.documentElement.dataset.theme === "dark"
+        && document.documentElement.dataset.themePref === "dark"
+        && home.getPanel() === "setup"
+        && themes.length === 1
+        && themes[0].theme === "dark",
+      "在 setup 面板下切换主题为深色同步改 data-theme/data-theme-pref 且停留在当前面板"
     );
-    /* 切回默认主题并回到 translate 面板 */
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    /* 切回浅色并回到 translate 面板 */
+    clickThemePref(homeRoot, "light");
     homeRoot.querySelector('button[data-panel="translate"]').click();
 
     home.setState(V3Fixtures.homeConnected);
@@ -296,79 +318,75 @@
     );
 
     homeRoot.querySelector('button[data-panel="ocr"]').click();
-    assert(panels.some(function (p) { return p && p.panel === "ocr"; }), "切换 OCR 面板触发 onSelectPanel");
+    assert(panels.some(function (p) { return p && p.panel === "ocr"; }), "切换截屏与图译面板触发 onSelectPanel");
     const ocrBoxMaxH = window.getComputedStyle(homeRoot.querySelector('[data-panel-view="ocr"] .studio-box')).maxHeight;
     assert(ocrBoxMaxH === "none", "OCR 面板 .studio-box 不受 max-height 裁切：" + ocrBoxMaxH);
-    const ocrSelect = homeRoot.querySelector('select[data-role="ocr-mode"]');
-    const ocrOptionVals = Array.prototype.slice.call(ocrSelect.options).map(function (o) { return o.value; });
-    assert(ocrOptionVals.join(",") === "raw,zh-en", "OCR 面板下拉收敛为 raw 与 zh-en 二选一：" + ocrOptionVals.join(","));
+    const ocrModeBtns = Array.prototype.slice.call(homeRoot.querySelectorAll('[data-role="ocr-mode-seg"] button[data-ocr-mode]'));
+    assert(
+      ocrModeBtns.map(function (b) { return b.dataset.ocrMode; }).join(",") === "translate,raw",
+      "截屏与图译面板使用方案 A 胶囊分段切换（translate / raw），无旧预处理预设"
+    );
 
     const ocrLeftBox = homeRoot.querySelector('#ocr-left-box');
     const ocrDrop = homeRoot.querySelector('[data-panel-view="ocr"] .ocr-dropzone');
-    const previewCountBeforeDrop = ocrPreviewRequests.length;
     const submitsBeforeDrop = imageSubmits.length;
-    const ocrRawDrop = new Event("drop", { bubbles: true, cancelable: true });
-    Object.defineProperty(ocrRawDrop, "dataTransfer", { value: { files: [mockImg] } });
-    ocrDrop.dispatchEvent(ocrRawDrop);
-    assert(
-      ocrPreviewRequests.length === previewCountBeforeDrop + 1
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].file === mockImg
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].immediate === true
-        && imageSubmits.length === submitsBeforeDrop,
-      "OCR 面板拖入图片后 0ms 立即派发 onRequestPreprocessPreview 且不自动触发 onSubmitImage"
-    );
-
-    homeRoot.querySelector('button[data-role="ocr-run-draft"]').click();
+    const ocrDropEv = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(ocrDropEv, "dataTransfer", { value: { files: [mockImg] } });
+    ocrDrop.dispatchEvent(ocrDropEv);
     assert(
       imageSubmits.length === submitsBeforeDrop + 1
-        && imageSubmits[imageSubmits.length - 1].mode === "raw"
-        && imageSubmits[imageSubmits.length - 1].panel === "ocr"
-        && !("lang_pair" in imageSubmits[imageSubmits.length - 1])
-        && !!imageSubmits[imageSubmits.length - 1].preprocess_params,
-      "OCR 面板 raw 模式点击「用当前参数试识别」派发 mode:'raw', panel:'ocr' 与 preprocess_params"
-    );
-
-    ocrSelect.value = "zh-en";
-    ocrSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    homeRoot.querySelector('button[data-role="ocr-run-chain"]').click();
-    assert(
-      imageSubmits.length === submitsBeforeDrop + 2
+        && imageSubmits[imageSubmits.length - 1].file === mockImg
         && imageSubmits[imageSubmits.length - 1].mode === "translate"
         && imageSubmits[imageSubmits.length - 1].lang_pair === "zh-en"
         && imageSubmits[imageSubmits.length - 1].panel === "ocr"
         && !("preprocess_params" in imageSubmits[imageSubmits.length - 1]),
-      "OCR 面板翻译模式点击「按启用预设识别」派发 mode:'translate', lang_pair:'zh-en', panel:'ocr'（不带 preprocess_params）"
+      "图译面板拖入图片后免调参立即派发 onSubmitImage(mode:'translate', lang_pair:'zh-en', panel:'ocr')"
     );
 
-    /* 有图状态下对左栏整盒 #ocr-left-box 再次拖放换图，立即刷新预览并清空旧状态 */
+    /* 切换仅提取文字模式立即以 raw 模式重新提交（不带 lang_pair） */
+    homeRoot.querySelector('[data-role="ocr-mode-seg"] button[data-ocr-mode="raw"]').click();
+    assert(
+      imageSubmits.length === submitsBeforeDrop + 2
+        && imageSubmits[imageSubmits.length - 1].mode === "raw"
+        && imageSubmits[imageSubmits.length - 1].panel === "ocr"
+        && !("lang_pair" in imageSubmits[imageSubmits.length - 1]),
+      "切到「仅提取文字」后立即以 mode:'raw', panel:'ocr' 提交（不带 lang_pair）"
+    );
+
+    /* 有图状态下对左栏整盒 #ocr-left-box 再次拖放换图，立即刷新文件名并触发识别 */
     const mockImg2 = new File(["png2"], "shot-2.png", { type: "image/png" });
     const ocrReplaceDrop = new Event("drop", { bubbles: true, cancelable: true });
     Object.defineProperty(ocrReplaceDrop, "dataTransfer", { value: { files: [mockImg2] } });
     ocrLeftBox.dispatchEvent(ocrReplaceDrop);
     assert(
-      ocrPreviewRequests.length === previewCountBeforeDrop + 2
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].file === mockImg2
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].immediate === true
-        && homeRoot.querySelector('[data-role="ocr-file-label"]').textContent === "shot-2.png",
-      "OCR 面板有图态在左栏整盒 #ocr-left-box 拖放可换图并 0ms 触发预览请求"
+      imageSubmits.length === submitsBeforeDrop + 3
+        && imageSubmits[imageSubmits.length - 1].file === mockImg2
+        && homeRoot.querySelector('[data-role="ocr-file-label"]').textContent.indexOf("shot-2.png") !== -1,
+      "图译面板有图态在左栏整盒 #ocr-left-box 拖放可换图并立即触发识别"
     );
 
     home.setState(V3Fixtures.homeOcrResult);
     const ocrOut = homeRoot.querySelector('[data-role="ocr-output"]').innerText;
-    assert(ocrOut.indexOf("Hello OCR world") !== -1 && ocrOut.indexOf("你好 OCR 世界") !== -1, "主页 OCR 面板展示原文与可选译文");
-    assert(ocrOut.indexOf("译文（英 → 中）") !== -1, "OCR 面板译文块标题使用 directionLabel 渲染方向");
+    assert(ocrOut.indexOf("Hello OCR world") !== -1 && ocrOut.indexOf("你好 OCR 世界") !== -1, "图译面板展示 RapidOCR 原文与本地 NMT 译文");
+    assert(ocrOut.indexOf("RapidOCR") !== -1 && ocrOut.indexOf("CTranslate2") !== -1 && ocrOut.indexOf("196ms") !== -1, "图译面板单行状态条展示 RapidOCR / CTranslate2 NMT 与耗时");
+    assert(homeRoot.querySelector('[data-role="ocr-dir-badge"]').textContent === "英 → 中", "图译面板方向徽章使用 directionLabel 渲染");
     const ocrOutEl = homeRoot.querySelector('[data-role="ocr-output"]');
     const ocrOutResultEl = ocrOutEl ? ocrOutEl.querySelector(".studio-result-text") : null;
     assert(
       !!ocrOutEl && !!ocrOutResultEl
         && window.getComputedStyle(ocrOutEl).userSelect === "text"
         && window.getComputedStyle(ocrOutResultEl).userSelect === "text",
-      "OCR 输出区 .box-body 与识别正文计算样式 userSelect 为 text"
+      "图译输出区 .box-body 与译文正文计算样式 userSelect 为 text"
     );
     homeRoot.querySelector('button[data-role="copy-ocr"]').click();
     assert(
       copies[copies.length - 1].kind === "ocr" && copies[copies.length - 1].text === "Hello OCR world",
       "主页复制 OCR 原文走 onCopy 回调"
+    );
+    homeRoot.querySelector('button[data-role="copy-ocr-translation"]').click();
+    assert(
+      copies[copies.length - 1].kind === "ocr_translation" && copies[copies.length - 1].text === "你好 OCR 世界",
+      "主页复制图译译文走 onCopy 回调"
     );
 
     homeRoot.querySelector('button[data-panel="history"]').click();
@@ -398,13 +416,13 @@
       document.documentElement.dataset.theme === "light" && qrBgLight === "rgb(255, 255, 255)",
       "亮色主题下二维码容器 .qr 背景保持纯白高对比静区（rgb(255, 255, 255)）"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    clickThemePref(homeRoot, "dark");
     const qrBgDark = qrBox ? window.getComputedStyle(qrBox).backgroundColor : "";
     assert(
       document.documentElement.dataset.theme === "dark" && qrBgDark === "rgb(255, 255, 255)",
       "暗色主题下二维码容器 .qr 背景保持纯白高对比静区（rgb(255, 255, 255)）"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    clickThemePref(homeRoot, "light");
     assert(document.documentElement.dataset.theme === "light", "二维码双主题对比校验后切回亮色主题");
     const lanCopyBtn = lanDom.querySelector("button.btn");
     assert(!!lanCopyBtn && !lanCopyBtn.disabled, "脱敏网址存在时可点击复制网址");
@@ -451,15 +469,17 @@
     assert(failText.indexOf("已就绪") === -1 || (failText.indexOf("语音识别") !== -1 && failText.indexOf("失败") !== -1), "失败不得显示成成功进度");
     const stepRows = Array.prototype.slice.call(setupPane.querySelectorAll("[data-step]"));
     assert(
-      stepRows.map(function (r) { return r.dataset.step; }).join(",") === "ollama_install,wait_ollama,ollama_pull,asr_runtime_install,asr_download"
-        && stepRows[0].innerText.indexOf("安装 Ollama 程序") !== -1 && stepRows[3].innerText.indexOf("安装语音识别运行环境") !== -1
-        && stepRows[4].innerText.indexOf("失败") !== -1 && stepRows[4].innerText.indexOf("下载中断") !== -1,
-      "一键装齐按固定顺序显示五步，失败步显示原因"
+      stepRows.map(function (r) { return r.dataset.step; }).join(",") === "nmt_download,ollama_install,wait_ollama,ollama_pull,asr_runtime_install,asr_download"
+        && stepRows[0].innerText.indexOf("下载截屏极速翻译模型") !== -1
+        && stepRows[1].innerText.indexOf("安装 Ollama 程序") !== -1
+        && stepRows[4].innerText.indexOf("安装语音识别运行环境") !== -1
+        && stepRows[5].innerText.indexOf("失败") !== -1 && stepRows[5].innerText.indexOf("下载中断") !== -1,
+      "一键装齐按固定顺序显示六步（nmt_download 置首），失败步显示原因"
     );
     const installBtn = setupPane.querySelector('button[data-role="install-all"]');
     assert(!!installBtn && installBtn.textContent === "从此步重试" && !installBtn.disabled, "失败时同一按钮显示「从此步重试」");
     const visibleButtons = Array.prototype.slice.call(setupPane.querySelectorAll("button.btn:not([hidden])")).map(function (b) { return b.textContent; });
-    assert(visibleButtons.join(",") === "从此步重试,重试", "模型页只有一键装齐与已停止服务的重试两个按钮，无逐项下载/安装/启动按钮：" + visibleButtons.join(","));
+    assert(visibleButtons.join(",") === "从此步重试,重试", "NMT 已就绪时模型页只有一键装齐与已停止服务的重试两个按钮：" + visibleButtons.join(","));
     installBtn.click();
     assert(setupActions.join(",") === "install-all", "点「从此步重试」走 onInstallAll 回调");
     const ollamaRow = setupPane.querySelector('[data-component="ollama"]');
@@ -480,13 +500,30 @@
       document.documentElement.dataset.theme === "light" && !!primaryBtn && wcagRatio(primaryBtn) >= 4.5,
       "亮色主题主按钮 .btn.primary 运行时 WCAG 对比度 ≥ 4.5:1"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    clickThemePref(homeRoot, "dark");
     assert(
       document.documentElement.dataset.theme === "dark" && wcagRatio(primaryBtn) >= 4.5,
       "暗色主题主按钮 .btn.primary 运行时 WCAG 对比度 ≥ 4.5:1"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
+    clickThemePref(homeRoot, "light");
     assert(document.documentElement.dataset.theme === "light", "主按钮双主题 WCAG 校验后切回亮色主题");
+
+    /* NMT 缺失态出现独立「单独下载」按钮并触发 onDownloadNmt；RapidOCR 显示内置常驻 */
+    home.setState(V3Fixtures.setupNmtMissing);
+    const rapidOcrRow = setupPane.querySelector('[data-model="rapidocr"]');
+    const nmtRow = setupPane.querySelector('[data-model="nmt"]');
+    const nmtDlBtn = nmtRow ? nmtRow.querySelector('button[data-role="nmt-download"]') : null;
+    assert(
+      !!rapidOcrRow && rapidOcrRow.innerText.indexOf("RapidOCR") !== -1 && rapidOcrRow.innerText.indexOf("内置常驻") !== -1
+        && !!nmtDlBtn && !nmtDlBtn.hidden && !nmtDlBtn.disabled && nmtDlBtn.textContent === "单独下载",
+      "模型与服务页展示 RapidOCR 内置常驻行及缺失态 NMT 独立「单独下载」按钮"
+    );
+    const actionsBeforeNmtDl = setupActions.length;
+    nmtDlBtn.click();
+    assert(
+      setupActions.length === actionsBeforeNmtDl + 1 && setupActions[setupActions.length - 1] === "download-nmt",
+      "点击 NMT「单独下载」走 onDownloadNmt 回调"
+    );
 
     home.setState(V3Fixtures.setupDownloading);
     const dlText = setupPane.innerText;
@@ -567,7 +604,7 @@
         message: ""
       }
     });
-    const asrModelSubUpgrade = setupPane.querySelectorAll(".row")[0].querySelector(".row-sub");
+    const asrModelSubUpgrade = setupPane.querySelector('[data-model="asr"] .row-sub');
     assert(
       !!asrModelSubUpgrade && asrModelSubUpgrade.textContent.indexOf(upgradeDeviceLabel) !== -1,
       "ASR 卡片副标题正常呈现 deviceLabel 升级提示文案"
@@ -582,7 +619,7 @@
         message: ""
       }
     });
-    const asrModelSubOldDriver = setupPane.querySelectorAll(".row")[0].querySelector(".row-sub");
+    const asrModelSubOldDriver = setupPane.querySelector('[data-model="asr"] .row-sub');
     assert(
       !!asrModelSubOldDriver && asrModelSubOldDriver.textContent.indexOf(oldDriverDeviceLabel) !== -1,
       "ASR 卡片副标题正常呈现 deviceLabel 旧驱动提示文案"
@@ -608,14 +645,14 @@
       setupPane.querySelector("textarea.field") === kwArea0 && kwArea0.value === "Qwen, Studio" && document.activeElement === kwArea0,
       "轮询刷新保留关键词未保存草稿、DOM 节点与焦点"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
-    home.setState({ theme: document.documentElement.dataset.theme });
+    clickThemePref(homeRoot, "dark");
+    home.setState({ themePref: "dark", theme: document.documentElement.dataset.theme });
     assert(
       setupPane.querySelector("textarea.field") === kwArea0 && kwArea0.value === "Qwen, Studio",
       "切换主题保留关键词未保存草稿与 DOM 节点"
     );
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
-    home.setState({ theme: document.documentElement.dataset.theme });
+    clickThemePref(homeRoot, "light");
+    home.setState({ themePref: "light", theme: document.documentElement.dataset.theme });
 
     setupPane.querySelector('button[role="switch"]').click();
     home.setState({ polish_enabled: false });
@@ -791,8 +828,6 @@
     function snapshotAllSelects() {
       homeRoot.querySelector('button[data-panel="translate"]').click();
       const tr = readSelectMetrics(homeRoot.querySelector('select[data-role="translate-lang-pair"]'));
-      homeRoot.querySelector('button[data-panel="ocr"]').click();
-      const ocr = readSelectMetrics(homeRoot.querySelector('select[data-role="ocr-mode"]'));
       homeRoot.querySelector('button[data-panel="setup"]').click();
       home.setSetupTab("voice");
       const audio = readSelectMetrics(setupPane.querySelector('select[data-role="setup-audio-input"]'));
@@ -800,15 +835,14 @@
       const shot = readSelectMetrics(setupPane.querySelector('select[data-role="setup-lang-pair"]'));
       return [
         { name: "工作台翻译语言对", m: tr },
-        { name: "工作台 OCR 模式", m: ocr },
         { name: "设置页输入设备", m: audio },
         { name: "设置页翻译语言对", m: shot }
       ];
     }
     assert(document.documentElement.dataset.theme === "light", "双态 select 校验前处于默认亮色主题");
     const lightSelects = snapshotAllSelects();
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
-    home.setState({ theme: document.documentElement.dataset.theme });
+    clickThemePref(homeRoot, "dark");
+    home.setState({ themePref: "dark", theme: document.documentElement.dataset.theme });
     assert(document.documentElement.dataset.theme === "dark", "双态 select 校验已切换至暗色主题");
     const darkSelects = snapshotAllSelects();
     for (let si = 0; si < darkSelects.length; si += 1) {
@@ -836,8 +870,8 @@
         label + " <select>/<option> 背景色与文字色随暗/亮主题同步切换"
       );
     }
-    homeRoot.querySelector('button[data-action="toggle-theme"]').click();
-    home.setState({ theme: document.documentElement.dataset.theme });
+    clickThemePref(homeRoot, "light");
+    home.setState({ themePref: "light", theme: document.documentElement.dataset.theme });
     assert(document.documentElement.dataset.theme === "light", "双态 select 校验后恢复默认亮色主题");
 
     home.setSetupTab("api");
@@ -1150,10 +1184,11 @@
     keyHome.setSetupTab("models");
     keyHome.setState({
       connection: "connected",
+      nmt: { status: "ready", modelsPresent: true, sizeLabel: "162 MB", message: "" },
       asr: { status: "ready", sidecarRunning: false, sizeLabel: "3.5 GB", message: "识别服务尚未启动" },
       ollama: { modelStatus: "ready", running: true, version: "0.12.6" }
     });
-    const asrTextOff = keySetupPane.querySelectorAll(".row")[0].innerText;
+    const asrTextOff = keySetupPane.querySelector('[data-model="asr"]').innerText;
     assert(keyRoot.innerText.indexOf("全部就绪") === -1, "权重齐未启动 sidecar 不显示全部就绪");
     assert(asrTextOff.indexOf("已就绪") === -1, "权重齐未启动不显示已就绪");
     assert(asrTextOff.indexOf("未启动") !== -1, "权重齐未启动显示未启动角标");
@@ -1161,20 +1196,21 @@
     assert(keyRoot.innerText.indexOf("有事项需要处理") !== -1, "未启动时 header 为需处理而非全部就绪");
 
     keyHome.setState({ asr: { status: "ready", sidecarRunning: undefined, message: "底层未给出运行状态" } });
-    const asrTextMissing = keySetupPane.querySelectorAll(".row")[0].innerText;
+    const asrTextMissing = keySetupPane.querySelector('[data-model="asr"]').innerText;
     assert(asrTextMissing.indexOf("已就绪") === -1, "缺 sidecarRunning 字段时不是已就绪");
     assert(asrTextMissing.indexOf("底层未给出运行状态") !== -1, "缺字段时仍展示后端说明");
 
     keyHome.setState({
+      nmt: { status: "ready", modelsPresent: true, sizeLabel: "162 MB", message: "" },
       asr: { status: "ready", sidecarRunning: true, sizeLabel: "3.5 GB", message: "" },
       ollama: { modelStatus: "ready", running: true, version: "0.12.6" }
     });
-    const asrTextOn = keySetupPane.querySelectorAll(".row")[0].innerText;
+    const asrTextOn = keySetupPane.querySelector('[data-model="asr"]').innerText;
     assert(asrTextOn.indexOf("已就绪") !== -1, "status ready 且 sidecarRunning===true 才显示已就绪");
-    assert(keyRoot.innerText.indexOf("全部就绪") !== -1, "两项都就绪时 header 全部就绪");
+    assert(keyRoot.innerText.indexOf("全部就绪") !== -1, "NMT/ASR/Ollama 均就绪时 header 全部就绪");
 
     keyHome.setState({ asr: { status: "unknown", sidecarRunning: null, message: "" } });
-    assert(keySetupPane.querySelectorAll(".row")[0].innerText.indexOf("已就绪") === -1, "底层未知不是 ready");
+    assert(keySetupPane.querySelector('[data-model="asr"]').innerText.indexOf("已就绪") === -1, "底层未知不是 ready");
     keyHome.destroy();
 
     /* ---------- 5. 设置页与工作台长报错防溢出几何与样式验收 ---------- */
@@ -1384,12 +1420,13 @@
     }, hooks);
 
     const progSetupPane = homeRoot.querySelector('[data-panel-view="setup"] .setup-pane');
-    const progModelRows = progSetupPane.querySelectorAll(".setup-section")[0].querySelectorAll(".row");
-    const progAsrSub = progModelRows[0].querySelector(".row-sub");
-    const progAsrBar = progModelRows[0].querySelector(".progress");
+    const progAsrRow = progSetupPane.querySelector('[data-model="asr"]');
+    const progOllRow = progSetupPane.querySelector('[data-model="ollama"]');
+    const progAsrSub = progAsrRow.querySelector(".row-sub");
+    const progAsrBar = progAsrRow.querySelector(".progress");
     const progAsrFill = progAsrBar.querySelector("i");
-    const progOllSub = progModelRows[1].querySelector(".row-sub");
-    const progOllBar = progModelRows[1].querySelector(".progress");
+    const progOllSub = progOllRow.querySelector(".row-sub");
+    const progOllBar = progOllRow.querySelector(".progress");
     const progOllFill = progOllBar.querySelector("i");
     const progStepRow = progSetupPane.querySelector('[data-step="asr_runtime_install"]');
     const progStepSub = progStepRow.querySelector(".row-sub");
@@ -1399,8 +1436,8 @@
 
     const childObserver = new MutationObserver(function () {});
     childObserver.observe(progStepsContainer, { childList: true, subtree: true });
-    childObserver.observe(progModelRows[0], { childList: true, subtree: true });
-    childObserver.observe(progModelRows[1], { childList: true, subtree: true });
+    childObserver.observe(progAsrRow, { childList: true, subtree: true });
+    childObserver.observe(progOllRow, { childList: true, subtree: true });
     function countElementChildMutations(observer) {
       let count = 0;
       observer.takeRecords().forEach(function (rec) {
@@ -1482,11 +1519,11 @@
         && progStepRow.querySelector(".row-sub") === progStepSub
         && progStepRow.querySelector(".progress") === progStepBar
         && progStepBar.querySelector("i") === progStepFill
-        && progModelRows[0].querySelector(".row-sub") === progAsrSub
-        && progModelRows[0].querySelector(".progress") === progAsrBar
+        && progAsrRow.querySelector(".row-sub") === progAsrSub
+        && progAsrRow.querySelector(".progress") === progAsrBar
         && progAsrBar.querySelector("i") === progAsrFill
-        && progModelRows[1].querySelector(".row-sub") === progOllSub
-        && progModelRows[1].querySelector(".progress") === progOllBar
+        && progOllRow.querySelector(".row-sub") === progOllSub
+        && progOllRow.querySelector(".progress") === progOllBar
         && progOllBar.querySelector("i") === progOllFill,
       "连续轮询 tick 更新进度时步骤行、进度条、asrSub/ollamaSub 节点身份不变且零元素节点拆挂（不重置流动动画）"
     );
@@ -1666,8 +1703,8 @@
     const setupPills = Array.prototype.slice.call(logsPane.querySelectorAll('[data-log-group="setup"] button[data-file]')).map(function (b) { return b.dataset.file; });
     assert(
       runtimePills.join(",") === "app.log,server.log,window.log,asr.log,ollama.log"
-        && setupPills.join(",") === "setup-asr_runtime_install.log,setup-ollama_install.log,setup-ollama_pull.log,setup-asr_download.log",
-      "来源胶囊精确展示两排 9 份规范日志（第 9 份为下划线 setup-asr_download.log）"
+        && setupPills.join(",") === "setup-nmt_download.log,setup-asr_runtime_install.log,setup-ollama_install.log,setup-ollama_pull.log,setup-asr_download.log",
+      "来源胶囊精确展示两排 10 份规范日志（含 setup-nmt_download.log 与 setup-asr_download.log）"
     );
     const appPill = logsPane.querySelector('button[data-file="app.log"]');
     const ollamaInstallPill = logsPane.querySelector('button[data-file="setup-ollama_install.log"]');
@@ -1940,12 +1977,12 @@
     const aboutKvRows = aboutPane.querySelectorAll('[data-role="about-kv"] .kv-table-row');
     assert(
       !!aboutHero
-        && aboutPane.querySelector('[data-role="about-version"]').textContent === "v3.4.6"
+        && aboutPane.querySelector('[data-role="about-version"]').textContent === "v3.6.0"
         && aboutKvRows.length === 9
         && aboutPane.innerText.indexOf("Ubuntu 24.04.1 LTS") !== -1
         && aboutPane.innerText.indexOf("Python 3.12.3（源码运行）") !== -1
         && aboutPane.innerText.indexOf("AGPL-3.0 + 商业授权") !== -1,
-      "关于面板渲染聚焦头卡（v3.4.6）与全部 9 行键值信息"
+      "关于面板渲染聚焦头卡（v3.6.0）与全部 9 行键值信息"
     );
     const aboutKvVals = Array.prototype.slice.call(aboutPane.querySelectorAll('[data-role="about-kv"] .kv-v'));
     assert(
@@ -2010,341 +2047,136 @@
     logsHome.destroy();
     assert(!homeRoot.querySelector('.v3-confirm[role="dialog"]'), "home.destroy() 同步销毁 V3.mountConfirm 对话框");
 
-    /* ---------- 9. 模板 A 图片 OCR 预处理预设面板（五态 / <img> 预览对照 / 5 参数零抖动 / 满额 3 条锁 / 非乐观 CRUD / 确认删除 / 持久顶栏） ---------- */
+    /* ---------- 9. 方案 A 截屏与图译面板（无旧预设抽屉 / 零 canvas / 单行引擎状态条 / 四态 / 持久顶栏 / RapidOCR 异常诚实呈报） ---------- */
     const ocrHome = V3.home.mount(homeRoot, { activePanel: "ocr" }, hooks);
     const ocrPane = homeRoot.querySelector('[data-panel-view="ocr"]');
     const ocrHeadWrap0 = homeRoot.querySelector('[data-role="ocr-head-actions"]');
 
-    /* 9.1 空态（无预设无图） */
+    /* 9.1 默认空态：零 <canvas>、零预处理预设控件、顶栏主按钮禁用 */
     assert(
       !!ocrHeadWrap0
         && !ocrPane.querySelector("canvas")
-        && ocrPane.querySelector('[data-role="ocr-quota-badge"]').textContent === "已启用 0 / 3"
-        && ocrPane.querySelector('[data-role="ocr-quota-hint"]').textContent.indexOf("当前未启用预处理预设，截屏翻译、纯 OCR 与工作台图片 OCR 均按默认原图识别") !== -1
+        && ocrPane.querySelectorAll(".studio-box").length === 2
         && !ocrPane.querySelector('[data-role="ocr-dropzone"]').hidden
-        && ocrPane.querySelector('[data-role="ocr-stage"]').hidden
-        && ocrPane.querySelector('button[data-role="ocr-run-draft"]') === null
-        && homeRoot.querySelector('button[data-role="ocr-run-draft"]').disabled === true
-        && homeRoot.querySelector('button[data-role="ocr-run-chain"]').disabled === true,
-      "OCR 面板默认空态展示「0 / 3 未启用默认原图识别」、拖拽区、零 <canvas> 且顶栏识别按钮禁用"
-    );
-    assert(
-      ocrPane.querySelectorAll('[data-role="ocr-starter-row"] button[data-starter]').length === 0,
-      "未注入 state.ocrStarterTemplates 时不私自伪造起步模板按钮"
+        && ocrPane.querySelector('[data-role="ocr-canvas-wrap"]').hidden
+        && homeRoot.querySelector('button[data-role="ocr-run"]').disabled === true
+        && ocrPane.querySelector('button[data-role="ocr-clear"]').disabled === true,
+      "图译面板默认空态展示清爽拖放区、零 <canvas>、仅含左右双盒且重识/清空按钮禁用"
     );
 
-    /* 9.2 注入起步模板与贴图，测试 3 种预览模式、算法文案、5 参数与零抖动 */
-    ocrHome.setState({
-      connection: "connected",
-      ocrStarterTemplates: V3Fixtures.OCR_STARTER_TEMPLATES
-    });
-    const starterBtns = Array.prototype.slice.call(ocrPane.querySelectorAll('[data-role="ocr-starter-row"] button[data-starter]'));
-    assert(
-      starterBtns.map(function (b) { return b.dataset.starter; }).join(",") === "dark_invert,low_contrast,strong_binary",
-      "注入 state.ocrStarterTemplates 后动态渲染 3 枚起步模板按钮"
-    );
-
+    /* 9.2 拖入截图后立即以 <img> 展示原图并触发 onSubmitImage */
     const ocrSampleFile = new File(["png-sample"], "dark-terminal.png", { type: "image/png" });
-    const preBeforeSample = ocrPreviewRequests.length;
+    const subsBeforeDrop9 = imageSubmits.length;
     const pasteBox = ocrPane.querySelector('#ocr-left-box');
     const sampleDrop = new Event("drop", { bubbles: true, cancelable: true });
     Object.defineProperty(sampleDrop, "dataTransfer", { value: { files: [ocrSampleFile] } });
     pasteBox.dispatchEvent(sampleDrop);
     assert(
-      ocrPreviewRequests.length === preBeforeSample + 1
-        && !ocrPane.querySelector('[data-role="ocr-preview-loading"]').hidden
-        && !!ocrPane.querySelector('[data-role="ocr-preview-loading"] .progress.indeterminate'),
-      "贴图后 0ms 进入预览加载遮罩且复用单源 .progress.indeterminate"
+      imageSubmits.length === subsBeforeDrop9 + 1
+        && imageSubmits[imageSubmits.length - 1].mode === "translate"
+        && imageSubmits[imageSubmits.length - 1].lang_pair === "zh-en"
+        && ocrPane.querySelector('[data-role="ocr-canvas-wrap"]').hidden === false
+        && ocrPane.querySelector('img[data-role="ocr-orig-img"]').hidden === false
+        && ocrPane.querySelector('[data-role="ocr-dropzone"]').hidden === true
+        && homeRoot.querySelector('button[data-role="ocr-run"]').disabled === false,
+      "贴图后仅以 <img> 展示原图、启用重新识别并免调参立即触发 onSubmitImage"
     );
 
-    ocrHome.setState({
-      ocr: {
-        processedPreviewUrl: V3Fixtures.SAMPLE_PNG_DATA_URL,
-        previewPhase: "ready",
-        imageWidth: 560,
-        imageHeight: 210,
-        otsuThreshold: 136
-      }
-    });
+    /* 9.3 加载态复用单源 .progress.indeterminate 且 1s 轮询下顶栏 headActionsEl 零拆挂 */
+    ocrHome.setState({ ocr: { phase: "loading" } });
     assert(
-      ocrPane.querySelector('[data-role="ocr-stage"]').innerText.indexOf("预览与正式识别共用后端同一算法") !== -1
-        && ocrPane.querySelector('[data-role="ocr-stage"]').innerText.indexOf("Canvas") === -1
-        && ocrPane.querySelector('[data-role="ocr-preview-loading"]').hidden === true
-        && ocrPane.querySelector('img[data-role="ocr-proc-img"]').hidden === false
-        && ocrPane.querySelector('[data-role="ocr-pane-orig"]').hidden === true,
-      "预览就绪后仅以 <img> 展示处理后预览图且文案不含 Canvas 演示字样"
+      !!ocrPane.querySelector('[data-role="ocr-output"] .box-loading .progress.indeterminate')
+        && homeRoot.querySelector('button[data-role="ocr-run"]').disabled === true,
+      "图译加载态复用单源 .progress.indeterminate 并禁用重新识别按钮"
     );
 
-    /* 3 预览模式切换（处理后 / 原图 / 左右对照）与分段胶囊零宽度抖动 */
-    const viewSeg = ocrPane.querySelector('[data-role="ocr-view-mode"]');
-    const viewSegWidths = new Set();
-    ["processed", "original", "split", "processed"].forEach(function (vm) {
-      viewSeg.querySelector('button[data-view="' + vm + '"]').click();
-      viewSegWidths.add(Math.round(viewSeg.getBoundingClientRect().width));
-    });
-    viewSeg.querySelector('button[data-view="split"]').click();
-    assert(
-      viewSegWidths.size === 1
-        && ocrPane.querySelector('[data-role="ocr-canvas-grid"]').classList.contains("split")
-        && !ocrPane.querySelector('[data-role="ocr-pane-orig"]').hidden
-        && !ocrPane.querySelector('[data-role="ocr-pane-proc"]').hidden,
-      "预览模式切换（处理后/原图/左右对照）生效且分段胶囊零横向抖动"
-    );
-
-    /* 二值化模式 off → otsu → manual → off 切换零纵向位移抖动 */
-    const binSeg = ocrPane.querySelector('[data-role="ocr-binarize-seg"]');
-    const presetsBox = ocrPane.querySelector('[data-role="ocr-presets-box"]');
-    const presetBoxYs = new Set();
-    for (let rep = 0; rep < 3; rep += 1) {
-      ["off", "otsu", "manual", "off"].forEach(function (bm) {
-        binSeg.querySelector('button[data-bin="' + bm + '"]').click();
-        presetBoxYs.add(Math.round(presetsBox.getBoundingClientRect().y));
-      });
-    }
-    assert(presetBoxYs.size === 1, "切换二值化模式（关闭/自动/手动）时预设列表零纵向位移抖动");
-
-    /* 套用「强黑白二值化」起步模板 + 手动滑块触发预览回调 */
-    const preBeforeStarter = ocrPreviewRequests.length;
-    ocrPane.querySelector('button[data-starter="strong_binary"]').click();
-    assert(
-      ocrPreviewRequests.length === preBeforeStarter + 1
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].params.binarize_mode === "otsu"
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].immediate === true
-        && ocrPane.querySelector('input[data-role="ocr-preset-name"]').value === "强黑白字幕二值化",
-      "套用起步模板写入参数与建议名称并立即触发 onRequestPreprocessPreview"
-    );
-    const contrastEl = ocrPane.querySelector('input[data-role="ocr-param-contrast"]');
-    contrastEl.value = "2.25";
-    contrastEl.dispatchEvent(new Event("input", { bubbles: true }));
-    assert(
-      ocrPane.querySelector('[data-role="ocr-val-contrast"]').textContent === "2.25"
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].params.contrast === 2.25
-        && ocrPreviewRequests[ocrPreviewRequests.length - 1].immediate === false,
-      "拖动滑块实时更新数值并以 immediate:false 派发 onRequestPreprocessPreview 供业务层防抖"
-    );
-
-    /* 9.3 新建预设（空名校验 + <3 自动启用 + savingPresets 写锁 + 失败保留草稿） */
-    const nameInput = ocrPane.querySelector('input[data-role="ocr-preset-name"]');
-    const saveBtn = ocrPane.querySelector('button[data-role="ocr-save-preset"]');
-    const savesBeforeEmpty = ocrPresetSaves.length;
-    nameInput.value = "   ";
-    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
-    saveBtn.click();
-    assert(
-      ocrPresetSaves.length === savesBeforeEmpty && !ocrPane.querySelector('[data-role="ocr-save-error"]').hidden,
-      "空预设名在表单就近提示错误且不派发 onSaveOcrPresets"
-    );
-
-    nameInput.value = "深底终端自定义";
-    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
-    saveBtn.click();
-    const createdReq = ocrPresetSaves[ocrPresetSaves.length - 1];
-    assert(
-      ocrPresetSaves.length === savesBeforeEmpty + 1
-        && createdReq.action === "create"
-        && createdReq.presets.length === 1
-        && createdReq.presets[0].enabled === true
-        && !!createdReq.presets[0].id
-        && ocrPane.querySelectorAll(".preset-row").length === 0,
-      "已启用 <3 时新建预设默认 enabled:true、生成非空 ID 且非乐观更新列表"
-    );
-
-    ocrHome.setState({ ocr: { savingPresets: true, presetsSaveError: "", presetsSaved: false } });
-    assert(
-      saveBtn.disabled === true
-        && nameInput.disabled === true
-        && contrastEl.disabled === true
-        && ocrPane.querySelector('button[data-role="ocr-new-preset"]').disabled === true,
-      "savingPresets=true 在途锁禁用全部写控件（保存/名称/滑块/新建）"
-    );
-
-    ocrHome.setState({ ocr: { savingPresets: false, presetsSaveError: "配置读写失败：磁盘不可写", presetsSaved: false } });
-    assert(
-      !ocrPane.querySelector('[data-role="ocr-save-error"]').hidden
-        && ocrPane.querySelector('[data-role="ocr-save-error"]').textContent.indexOf("磁盘不可写") !== -1
-        && nameInput.value === "深底终端自定义",
-      "保存失败回显后端中文错误并保留未保存 draft 内容"
-    );
-
-    /* 9.4 满额 3 条启用预设（4 条列表：3 启 1 停，第 4 条开关锁死 + 新建第 5 条存为停用 + 长名不溢出 + 真实线格式 #rank 链路渲染） */
-    ocrHome.setState(V3Fixtures.homeOcrPresetsFull);
-    const fullTraceSteps = Array.prototype.slice.call(ocrPane.querySelectorAll('[data-role="ocr-trace-line"] .trace-step')).map(function (el) { return el.textContent; });
-    assert(
-      fullTraceSteps.length === 3
-        && fullTraceSteps[0] === "#1 夜间暗色终端… 34%"
-        && fullTraceSteps[1] === "#2 低对比灰底文档 52%"
-        && fullTraceSteps[2] === "#3 强黑白视频字幕 91% ✓",
-      "执行链路 .trace-step 按真实后端线格式（label 不含 #rank）自动拼接 #1/#2/#3 前缀"
-    );
-    const fullRows = ocrPane.querySelectorAll(".preset-row");
-    const fourthRow = fullRows[3];
-    const fourthSwitch = fourthRow ? fourthRow.querySelector('button[data-preset-act="toggle"]') : null;
-    const savesBeforeLocked = ocrPresetSaves.length;
-    if (fourthSwitch) fourthSwitch.click();
-    assert(
-      fullRows.length === 4
-        && ocrPane.querySelector('[data-role="ocr-quota-badge"]').textContent === "已启用 3 / 3 · 已达上限"
-        && !!fourthSwitch && fourthSwitch.disabled === true && fourthSwitch.getAttribute("aria-disabled") === "true"
-        && ocrPresetSaves.length === savesBeforeLocked
-        && ocrPane.scrollWidth <= ocrPane.clientWidth + 1,
-      "满额 3/3 时第 4 条未启用开关置灰锁定且点击不发请求，超长预设名零横向溢出"
-    );
-
-    /* 切换新建预设与编辑预设时清理旧的保存成功/失败提示 */
-    ocrHome.setState({ ocr: { presetsSaved: true, presetsSaveError: "旧保存报错" } });
-    ocrPane.querySelector('button[data-role="ocr-new-preset"]').click();
-    assert(
-      ocrPane.querySelector('[data-role="ocr-save-feedback"]').hidden === true
-        && ocrPane.querySelector('[data-role="ocr-save-error"]').hidden === true,
-      "点击新建预设时同步清理残留 presetsSaved / presetsSaveError 提示"
-    );
-
-    /* 满额时新建第 5 条必须存为停用（enabled: false） */
-    nameInput.value = "第五条备用预设";
-    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
-    saveBtn.click();
-    const fifthReq = ocrPresetSaves[ocrPresetSaves.length - 1];
-    assert(
-      fifthReq.action === "create"
-        && fifthReq.presets.length === 5
-        && fifthReq.presets[4].enabled === false,
-      "满额 3 条时新建第 5 条预设存为 enabled:false（严防超限）"
-    );
-
-    /* 上移调序、编辑保留草稿失败与 V3.mountConfirm 删除确认 */
-    const savesBeforeUp = ocrPresetSaves.length;
-    fullRows[1].querySelector('button[data-preset-act="up"]').click();
-    assert(
-      ocrPresetSaves.length === savesBeforeUp + 1
-        && ocrPresetSaves[ocrPresetSaves.length - 1].action === "reorder"
-        && ocrPresetSaves[ocrPresetSaves.length - 1].presets[0].id === "preset-gray-2",
-      "点击上移按钮派发 onSaveOcrPresets(action='reorder') 并交换顺序"
-    );
-
-    ocrHome.setState({ ocr: { presetsSaved: true, presetsSaveError: "旧编辑报错" } });
-    fullRows[2].querySelector('button[data-preset-act="edit"]').click();
-    assert(
-      ocrPane.querySelector('[data-role="ocr-editor-title"]').textContent.indexOf("强黑白视频字幕二值化") !== -1
-        && !ocrPane.querySelector('[data-role="ocr-editor-badge"]').hidden
-        && !ocrPane.querySelector('button[data-role="ocr-cancel-edit"]').hidden
-        && ocrPane.querySelector('[data-role="ocr-save-feedback"]').hidden === true
-        && ocrPane.querySelector('[data-role="ocr-save-error"]').hidden === true,
-      "点击预设编辑载入参数进入编辑态，并清理旧 presetsSaved / presetsSaveError 提示"
-    );
-
-    /* 删除走统一 V3.mountConfirm 确认框 */
-    const savesBeforeDel = ocrPresetSaves.length;
-    fullRows[3].querySelector('button[data-preset-act="delete"]').click();
-    const ocrConfirm1 = homeRoot.querySelector('.v3-confirm[role="dialog"]');
-    assert(!!ocrConfirm1 && ocrPresetSaves.length === savesBeforeDel, "点击删除预设弹出 V3.mountConfirm 确认框且未提前删除");
-    if (ocrConfirm1) ocrConfirm1.querySelector("button.btn:not(.primary)").click();
-    assert(!homeRoot.querySelector('.v3-confirm[role="dialog"]') && ocrPresetSaves.length === savesBeforeDel, "取消删除不触发 onSaveOcrPresets");
-    fullRows[3].querySelector('button[data-preset-act="delete"]').click();
-    const ocrConfirm2 = homeRoot.querySelector('.v3-confirm[role="dialog"]');
-    if (ocrConfirm2) ocrConfirm2.querySelector("button.btn.primary").click();
-    assert(
-      !!ocrConfirm2
-        && !homeRoot.querySelector('.v3-confirm[role="dialog"]')
-        && ocrPresetSaves.length === savesBeforeDel + 1
-        && ocrPresetSaves[ocrPresetSaves.length - 1].action === "delete"
-        && ocrPresetSaves[ocrPresetSaves.length - 1].presets.length === 3,
-      "确认删除关闭弹窗并触发 onSaveOcrPresets(action='delete')"
-    );
-
-    /* 9.5 持久 headActionsEl 在 1s 轮询下零拆挂，且保留输入框未保存草稿与焦点 */
     const ocrHeadContainer = homeRoot.querySelector(".studio-actions");
     const ocrHeadObs = new MutationObserver(function () {});
     ocrHeadObs.observe(ocrHeadContainer, { childList: true });
-    nameInput.focus();
-    nameInput.value = "轮询中未保存标题";
-    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     ocrHome.setState({ asr: { message: "ocr-poll-tick" } });
     const ocrHeadMuts = ocrHeadObs.takeRecords();
     ocrHeadObs.disconnect();
     assert(
       ocrHeadMuts.length === 0
-        && homeRoot.querySelector('[data-role="ocr-head-actions"]') === ocrHeadWrap0
-        && nameInput.value === "轮询中未保存标题"
-        && document.activeElement === nameInput,
-      "OCR 面板 1s 状态轮询下顶栏 headActionsEl 零拆挂，且保留预设名称输入与焦点"
+        && homeRoot.querySelector('[data-role="ocr-head-actions"]') === ocrHeadWrap0,
+      "图译面板 1s 状态轮询下顶栏 headActionsEl 零拆挂"
     );
 
-    /* 9.6 预览报错重试、OCR 报错按 lastRunKind 重试（draft vs chain）与动态尝试预设数文案 */
+    /* 9.4 成功结果态（译文置顶 + RapidOCR 原文副块 + 单行耗时条）与纯 OCR 切换 */
+    ocrHome.setState(V3Fixtures.homeOcrResult);
+    assert(
+      !!ocrPane.querySelector('[data-role="ocr-perf-strip"]')
+        && ocrPane.querySelector('[data-role="ocr-translation-text"]').textContent === "你好 OCR 世界"
+        && ocrPane.querySelector('[data-role="ocr-raw-text"]').textContent === "Hello OCR world"
+        && ocrPane.querySelector('button[data-role="copy-ocr-translation"]').hidden === false
+        && ocrPane.querySelector('button[data-role="copy-ocr-translation"]').disabled === false
+        && ocrPane.scrollWidth <= ocrPane.clientWidth + 1,
+      "图译结果态展示单行状态条、译文正文、RapidOCR 原文副块且零横向溢出"
+    );
+
+    ocrHome.setState({ ocr: { phase: "result", mode: "raw", ocr_text: "Raw OCR only", text: "", elapsedMs: 64 } });
+    assert(
+      ocrPane.querySelector('[data-role="ocr-raw-text"]').textContent === "Raw OCR only"
+        && ocrPane.querySelector('button[data-role="copy-ocr-translation"]').hidden === true
+        && ocrPane.querySelector('button[data-role="copy-ocr"]').disabled === false,
+      "纯 OCR 模式仅展示原文并隐藏复制译文按钮"
+    );
+
+    /* 9.5 报错态就近展示后端错误、绝不拿 ocr_text 冒充译文，点重试重新提交 */
     ocrHome.setState({
       ocr: {
-        previewPhase: "error",
-        previewErrorCode: "invalid_request",
-        previewError: "图像损坏",
         phase: "error",
+        mode: "translate",
         error: "ocr_failed",
-        message: "未识别到文本",
-        ocr_text: "不应泄露的旧原文",
-        lastRunKind: "draft"
+        message: "未检测到清晰文本区域",
+        ocr_text: "不应泄露的旧原文"
       }
     });
     assert(
-      !ocrPane.querySelector('[data-role="ocr-preview-error"]').hidden
-        && ocrPane.querySelector('[data-role="ocr-preview-error"]').innerText.indexOf("图像损坏") !== -1
-        && ocrPane.querySelector('[data-role="ocr-output"]').innerText.indexOf("未识别到文本") !== -1
+      ocrPane.querySelector('[data-role="ocr-output"]').innerText.indexOf("未检测到清晰文本区域") !== -1
         && ocrPane.querySelector('[data-role="ocr-output"]').innerText.indexOf("不应泄露的旧原文") === -1,
-      "预览与识别报错态均就近呈现后端原文且绝不把 ocr_text 当成功输出"
+      "图译报错态如实展示后端原文且绝不把 ocr_text 当成功输出"
     );
-    const subsBeforeDraftRetry = imageSubmits.length;
+    const subsBeforeRetry = imageSubmits.length;
     ocrPane.querySelector('button[data-role="ocr-retry"]').click();
     assert(
-      imageSubmits.length === subsBeforeDraftRetry + 1 && !!imageSubmits[imageSubmits.length - 1].preprocess_params,
-      "lastRunKind='draft' 报错点击重试按草稿参数重跑（携带 preprocess_params）"
+      imageSubmits.length === subsBeforeRetry + 1
+        && imageSubmits[imageSubmits.length - 1].panel === "ocr",
+      "图译报错点击重试重新派发 onSubmitImage"
     );
 
-    ocrHome.setState({ ocr: { phase: "error", error: "ocr_failed", message: "链路失败", lastRunKind: "chain" } });
-    ocrPane.querySelector('button[data-role="ocr-retry"]').click();
-    assert(
-      imageSubmits.length === subsBeforeDraftRetry + 2 && !("preprocess_params" in imageSubmits[imageSubmits.length - 1]),
-      "lastRunKind='chain' 报错点击重试按启用预设链路重跑（不带 preprocess_params）"
-    );
-
-    /* 2 条预设全未达标→补跑原图择优：校验动态尝试预设数文案 */
-    ocrHome.setState({
-      ocr: {
-        phase: "result",
-        mode: "raw",
-        ocr_text: "Fallback text",
-        text: "",
-        ocr_meta: {
-          run_mode: "preset_chain",
-          matched_preset_id: null,
-          matched_preset_name: "默认原图",
-          matched_rank: null,
-          confidence: 78,
-          elapsed_ms: 480,
-          early_stopped: false,
-          fallback_to_original: true,
-          attempts: [
-            { preset_id: "preset-dark-1", label: "深底", rank: 1, confidence: 41, score: 30, valid_chars: 6, accepted: false },
-            { preset_id: "preset-gray-2", label: "灰字", rank: 2, confidence: 60, score: 45, valid_chars: 9, accepted: false },
-            { preset_id: null, label: "默认原图", rank: null, confidence: 78, score: 78, valid_chars: 12, accepted: true }
-          ]
-        }
-      }
-    });
-    const fbTraceSteps = Array.prototype.slice.call(ocrPane.querySelectorAll('[data-role="ocr-trace-line"] .trace-step')).map(function (el) { return el.textContent; });
-    assert(
-      ocrPane.querySelector('[data-role="ocr-hit-strip"]').innerText.indexOf("已尝试 2 条预设") !== -1
-        && ocrPane.querySelector('[data-role="ocr-hit-strip"]').innerText.indexOf("3 条预设") === -1
-        && fbTraceSteps[0] === "#1 深底 41%"
-        && fbTraceSteps[1] === "#2 灰字 60%"
-        && fbTraceSteps[2] === "默认原图 78% ✓",
-      "全未达标补跑原图摘要动态展示实际尝试预设数（2 条），且链路步按真实线格式渲染 #1 深底 / #2 灰字 / 默认原图（无 #）"
-    );
-
-    /* 清除按钮触发 onClearOcr 并恢复拖拽区 */
+    /* 9.6 清除按钮恢复拖放区并派发 onClearOcr */
     const clearsBefore = ocrClearCalls;
     ocrPane.querySelector('button[data-role="ocr-clear"]').click();
     assert(
       ocrClearCalls === clearsBefore + 1
         && !ocrPane.querySelector('[data-role="ocr-dropzone"]').hidden
-        && ocrPane.querySelector('[data-role="ocr-stage"]').hidden,
-      "点击清除按钮清空预览与结果并派发 onClearOcr"
+        && ocrPane.querySelector('[data-role="ocr-canvas-wrap"]').hidden,
+      "点击清空恢复拖放区并派发 onClearOcr"
+    );
+
+    /* 9.7 三态主题分段器系统跟随态微提示与键盘切换验收 */
+    clickThemePref(homeRoot, "system");
+    ocrHome.setState({ themePref: "system", theme: "dark" });
+    assert(
+      document.documentElement.dataset.theme === "dark"
+        && document.documentElement.dataset.themePref === "system"
+        && homeRoot.querySelector('[data-role="theme-state-hint"]').textContent === "系统 · 深色",
+      "跟随系统且当前有效主题为深色时，微提示展示「系统 · 深色」"
+    );
+    clickThemePref(homeRoot, "light");
+
+    /* 9.8 设置页 RapidOCR capability 异常时诚实展示异常（不假报就绪） */
+    ocrHome.setState({
+      activePanel: "setup",
+      setupTab: "models",
+      connection: "connected",
+      capabilities: [{ id: "ocr_engine", name: "本地 OCR 引擎 (RapidOCR)", available: false, detail: "缺少内置 ONNX 模型" }]
+    });
+    const rapidRowErr = homeRoot.querySelector('[data-panel-view="setup"] [data-model="rapidocr"]');
+    assert(
+      !!rapidRowErr && rapidRowErr.innerText.indexOf("异常") !== -1 && rapidRowErr.innerText.indexOf("缺少内置 ONNX 模型") !== -1,
+      "RapidOCR capability 报错时设置页诚实显示异常与后端原因"
     );
 
     ocrHome.destroy();
