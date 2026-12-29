@@ -35,13 +35,17 @@ if [[ ! -f "$APP_BUNDLE/Contents/Frameworks/_asr_runtime/runtimes/asr/server.py"
   exit 1
 fi
 
-for model_file in PP-OCRv6_det_small.onnx PP-OCRv6_rec_small.onnx; do
-  if [[ ! -f "$APP_BUNDLE/Contents/Frameworks/rapidocr/models/${model_file}" \
-     && ! -f "$APP_BUNDLE/Contents/Resources/rapidocr/models/${model_file}" ]]; then
-    echo "ERROR: missing bundled RapidOCR model ${model_file} inside bundle: $APP_BUNDLE" >&2
+for rapid_asset in models/PP-OCRv6_det_small.onnx models/PP-OCRv6_rec_small.onnx LICENSE MODEL_LICENSES.md; do
+  if [[ ! -f "$APP_BUNDLE/Contents/Frameworks/rapidocr/${rapid_asset}" \
+     && ! -f "$APP_BUNDLE/Contents/Resources/rapidocr/${rapid_asset}" ]]; then
+    echo "ERROR: missing bundled RapidOCR asset ${rapid_asset} inside bundle: $APP_BUNDLE" >&2
     exit 1
   fi
 done
+
+echo "Running offline frozen executable smoke test inside spaced .app bundle..."
+HTTP_PROXY="http://127.0.0.1:9" HTTPS_PROXY="http://127.0.0.1:9" ALL_PROXY="http://127.0.0.1:9" NO_PROXY="" \
+  "$MAIN_BIN" --internal-smoke-ocr "$ROOT/docs/site/assets/workbench-light.png"
 
 DMG_STAGE="$ROOT/build/dmg-stage"
 rm -rf "$DMG_STAGE"

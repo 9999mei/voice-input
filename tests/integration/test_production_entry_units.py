@@ -18,6 +18,7 @@ from _paths import (
     INTERNAL_CHILD_GUARD_FLAG,
     INTERNAL_SERVER_FLAG,
     INTERNAL_SETUP_WORKER_FLAG,
+    INTERNAL_SMOKE_OCR_FLAG,
     INTERNAL_WINDOW_FLAG,
     PROGRAM_ROOT,
 )
@@ -216,12 +217,14 @@ def test_entry_daemon_dispatches_five_modes_and_handles_none_stdio(monkeypatch):
         "run_server": make("server", 12),
         "run_setup_worker": make("setup_worker", 13),
         "run_window": make("window", 14),
+        "run_smoke_ocr": make("smoke_ocr", 15),
         "run_daemon": _daemon,
     }
     assert entry.dispatch(["app", INTERNAL_CHILD_GUARD_FLAG, "--mode", "watch"], **kw) == 11
     assert entry.dispatch(["app", INTERNAL_SERVER_FLAG, "--factory", "app:create_production_app"], **kw) == 12
     assert entry.dispatch(["app", INTERNAL_SETUP_WORKER_FLAG, "--kind", "ollama_pull"], **kw) == 13
     assert entry.dispatch(["app", INTERNAL_WINDOW_FLAG, "--url", "https://127.0.0.1:17945/"], **kw) == 14
+    assert entry.dispatch(["app", INTERNAL_SMOKE_OCR_FLAG, "sample.png"], **kw) == 15
     assert entry.dispatch(["app"], **kw) == 0
     assert entry.dispatch(["app", "--background"], **kw) == 0
     assert entry.dispatch(["app", "-psn_0_12345"], **kw) == 0
@@ -230,6 +233,7 @@ def test_entry_daemon_dispatches_five_modes_and_handles_none_stdio(monkeypatch):
         ("server", ["--factory", "app:create_production_app"]),
         ("setup_worker", ["--kind", "ollama_pull"]),
         ("window", ["--url", "https://127.0.0.1:17945/"]),
+        ("smoke_ocr", ["sample.png"]),
         ("daemon", []),
         ("daemon", []),
         ("daemon", []),
@@ -366,9 +370,56 @@ def test_fresh_interpreter_imports_have_no_circular_import():
         assert proc.returncode == 0, f"全新解释器导入 {mod!r} 失败（退出码 {proc.returncode}）：{proc.stderr}"
 
 
-def test_sync_desktop_config_isolates_autostart_error_from_theme_sync(tmp_path: Path):
+def test_entry_daemon_internal_smoke_ocr_real_offline_and_failures(tmp_path: Path, capsys, monkeypatch):
+    """R4 真实离线冒烟：entry_daemon --internal-smoke-ocr 验证 RapidOCR + ONNX + CTranslate2 + SentencePiece，零 Qt 预导入。"""
+    import json
+
+    entry = _load_entry_daemon()
+    sample = ROOT / "docs" / "site" / "assets" / "workbench-light.png"
+    assert sample.is_file()
+
+    # 1) 独立子进程真跑 entry_daemon.py --internal-smoke-ocr（禁用代理模拟断网，且核验零 PySide6 预导入）
+    entry_path = ROOT / "packaging" / "pyinstaller" / "entry_daemon.py"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "ALL_PROXY": "http://127.0.0.1:9",
+        "NO_PROXY": "",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(entry_path), INTERNAL_SMOKE_OCR_FLAG, str(sample)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["ok"] is True and summary["blocks"] > 0 and summary["chars"] > 0
+    assert summary["onnx_providers"] and summary["ctranslate2_cpu_compute_types"]
+    assert summary["sentencepiece_ready"] is True
+
+    # 2) 缺参 / 图片不存在 → 非 0 退出并写 stderr
+    assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG]) == 2
+    assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG, str(tmp_path / "missing.png")]) == 2
+    assert "[smoke-ocr]" in capsys.readouterr().err
+
+    # 3) 冻结态下缺少随包 rapidocr/models/*.onnx → 必须失败返回非 0，绝不偷回落到宿主机外部模型
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "empty-bundle"), raising=False)
+    assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG, str(sample)]) == 1
+    assert "缺少随包 RapidOCR 模型" in capsys.readouterr().err
+
+
+def test_sync_desktop_config_isolates_autostart_error_and_catches_real_configstore_errors(tmp_path: Path, monkeypatch):
+    """R5：验证自启失败不阻塞主题同步，且使用真实 ConfigStore 覆盖坏 JSON 与读盘权限错误（均捕获 LogicError 不外逸）。"""
     from types import SimpleNamespace
 
+    from _config import ConfigStore
     from _contracts import ErrorCode
     from _desktop.desktop_integration import sync_desktop_config
     from _paths import AppPaths
@@ -382,6 +433,7 @@ def test_sync_desktop_config_isolates_autostart_error_from_theme_sync(tmp_path: 
             del enabled, command
             raise OSError("permission denied")
 
+    # 1) 自启 OSError 不阻塞主窗主题同步
     sync_desktop_config(
         lambda: SimpleNamespace(autostart_enabled=True, ui_theme="dark"),
         _FailAutostart(),  # type: ignore[arg-type]
@@ -391,3 +443,41 @@ def test_sync_desktop_config_isolates_autostart_error_from_theme_sync(tmp_path: 
     )
     assert errors and errors[0][0] == ErrorCode.config_io and "开机自启" in errors[0][1]
     assert synced == ["dark"]
+
+    # 2) R5①：真实 ConfigStore 遇损坏 JSON → 抛 LogicError(config_io)，必须被捕获转 on_error 不外逸
+    corrupt_cfg = tmp_path / "corrupt-config.json"
+    corrupt_cfg.write_text("{not-valid-json", encoding="utf-8")
+    errors.clear()
+    synced.clear()
+    sync_desktop_config(
+        ConfigStore(corrupt_cfg).load,
+        _FailAutostart(),  # type: ignore[arg-type]
+        paths,
+        sync_theme=synced.append,
+        on_error=lambda code, msg: errors.append((code, msg)),
+    )
+    assert len(errors) == 1 and errors[0][0] == ErrorCode.config_io
+    assert synced == []
+
+    # 3) R5②：真实 ConfigStore 遇读盘 PermissionError → 抛 LogicError(config_io)，必须被捕获转 on_error 不外逸
+    perm_cfg = tmp_path / "perm-config.json"
+    perm_cfg.write_text('{"ui_theme": "dark"}', encoding="utf-8")
+    orig_read_text = Path.read_text
+
+    def _deny_perm(self: Path, *a, **kw):
+        if self == perm_cfg:
+            raise PermissionError("EACCES: cannot read config.json")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", _deny_perm)
+    errors.clear()
+    synced.clear()
+    sync_desktop_config(
+        ConfigStore(perm_cfg).load,
+        _FailAutostart(),  # type: ignore[arg-type]
+        paths,
+        sync_theme=synced.append,
+        on_error=lambda code, msg: errors.append((code, msg)),
+    )
+    assert len(errors) == 1 and errors[0][0] == ErrorCode.config_io and "EACCES" in errors[0][1]
+    assert synced == []

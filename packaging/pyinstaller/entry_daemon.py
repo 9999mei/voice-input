@@ -1,23 +1,28 @@
 """PyInstaller 单可执行冻结入口：在导入任何 Qt / PySide6 模块前先按 argv[1] 派发内部子进程。
 
-支持 5 路派发：
+支持 6 路派发：
 - `--internal-child-guard`  → `_platform.child_guard.main(rest)`
 - `--internal-server`       → `uvicorn.main.main(args=rest, prog_name="uvicorn")`（显式导入 `app`）
 - `--internal-setup-worker` → `_v3.setup_worker.main(rest)`（`__main__` 退出走 `os._exit(code)`）
 - `--internal-window`       → `_window.__main__.main(rest)`
+- `--internal-smoke-ocr`    → 离线冻结产物冒烟（校验随包 RapidOCR + ONNX Runtime + CTranslate2 + SentencePiece，不导入 Qt）
 - 其它（无参 / `--background` / macOS `-psn_*` 等）→ `daemon.main()`
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from _paths import (
     INTERNAL_CHILD_GUARD_FLAG,
     INTERNAL_SERVER_FLAG,
     INTERNAL_SETUP_WORKER_FLAG,
+    INTERNAL_SMOKE_OCR_FLAG,
     INTERNAL_WINDOW_FLAG,
+    resolve_program_root,
 )
 
 
@@ -68,6 +73,73 @@ def _run_window(rest: list[str]) -> int:
     return int(window_main(rest))
 
 
+def _run_smoke_ocr(rest: list[str]) -> int:
+    """打包期离线冒烟：在零 Qt 预导入下核验随包 RapidOCR + ONNX Runtime + CTranslate2 + SentencePiece。"""
+    if len(rest) != 1 or not rest[0].strip():
+        if sys.stderr is not None:
+            print("[smoke-ocr] 用法：--internal-smoke-ocr <image_path>", file=sys.stderr, flush=True)
+        return 2
+    image_path = Path(rest[0]).resolve()
+    if not image_path.is_file():
+        if sys.stderr is not None:
+            print(f"[smoke-ocr] 冒烟样本图片不存在：{image_path}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        import ctranslate2
+        import onnxruntime
+        import sentencepiece
+
+        import _ocr
+        import _ocr_layout
+
+        root = resolve_program_root()
+        bundled_models = root / "rapidocr" / "models"
+        is_frozen = bool(getattr(sys, "frozen", False))
+        if is_frozen or bundled_models.is_dir():
+            det_path = (bundled_models / _ocr.DET_MODEL_FILENAME).resolve()
+            rec_path = (bundled_models / _ocr.REC_MODEL_FILENAME).resolve()
+            if not det_path.is_file() or not rec_path.is_file():
+                raise FileNotFoundError(f"缺少随包 RapidOCR 模型：{det_path} / {rec_path}")
+            if not det_path.is_relative_to(root) or not rec_path.is_relative_to(root):
+                raise RuntimeError(f"随包 RapidOCR 模型路径越出当前程序根 {root}：{det_path}")
+            model_dir: Path | None = bundled_models
+        else:
+            det_path, rec_path = _ocr.resolve_model_paths()
+            model_dir = det_path.parent
+
+        providers = list(onnxruntime.get_available_providers())
+        if not providers:
+            raise RuntimeError("onnxruntime 未报告任何可用 ExecutionProvider")
+        compute_types = sorted(ctranslate2.get_supported_compute_types("cpu"))
+        if not compute_types:
+            raise RuntimeError("ctranslate2 CPU compute types 为空")
+        _sp_proc = sentencepiece.SentencePieceProcessor()
+        assert _sp_proc is not None
+
+        engine = _ocr.RapidOcrEngine(model_dir=model_dir)
+        result = _ocr_layout.extract_ocr_layout_result(image_path.read_bytes(), recognize_fn=engine.recognize_rgb)
+        if not result.blocks or not result.ocr_text.strip():
+            raise RuntimeError("extract_ocr_layout_result 未识别到任何文本块")
+
+        summary = {
+            "ok": True,
+            "blocks": len(result.blocks),
+            "chars": len(result.ocr_text.strip()),
+            "det_model": str(det_path),
+            "rec_model": str(rec_path),
+            "onnx_providers": providers,
+            "ctranslate2_cpu_compute_types": compute_types,
+            "sentencepiece_ready": True,
+        }
+        if sys.stdout is not None:
+            print(json.dumps(summary, ensure_ascii=False), flush=True)
+        return 0
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(f"[smoke-ocr] 失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
 def _run_daemon() -> int:
     import daemon
 
@@ -101,6 +173,7 @@ def dispatch(
     run_server: Callable[[list[str]], int] = _run_server,
     run_setup_worker: Callable[[list[str]], int] = _run_setup_worker,
     run_window: Callable[[list[str]], int] = _run_window,
+    run_smoke_ocr: Callable[[list[str]], int] = _run_smoke_ocr,
     run_daemon: Callable[[], int] = _run_daemon,
 ) -> int:
     """按 argv[1] 派发内部子进程或应用主进程，返回整型退出码（不直接调 os._exit）。"""
@@ -114,6 +187,8 @@ def dispatch(
         return int(run_setup_worker(rest))
     if flag == INTERNAL_WINDOW_FLAG:
         return int(run_window(rest))
+    if flag == INTERNAL_SMOKE_OCR_FLAG:
+        return int(run_smoke_ocr(rest))
     return int(run_daemon())
 
 

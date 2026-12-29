@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from _contracts import ErrorCode
+from _contracts import ErrorCode, LogicError
 from _paths import APP_DISPLAY_NAME, AppPaths, app_command
 from _platform.protocol import PlatformAdapter
 
@@ -32,6 +32,9 @@ def sync_desktop_config(
     """启动与 config_changed 共享的桌面配置落地：读取配置，隔离应用开机自启与主窗原生主题同步。"""
     try:
         cfg = load_config()
+    except LogicError as exc:
+        on_error(exc.code, exc.message)
+        return
     except OSError as exc:
         on_error(ErrorCode.config_io, f"读取配置失败：{exc}")
         return

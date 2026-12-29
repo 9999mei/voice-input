@@ -25,13 +25,15 @@ if (-not (Test-Path $AsrServer -PathType Leaf)) {
     throw "Missing isolated ASR runtime closure: $AsrServer"
 }
 
-# ---- Verify bundled RapidOCR PP-OCRv6 models, config & notices in _internal/ ----
+# ---- Verify bundled RapidOCR PP-OCRv6 models, configs & license notices in _internal/ ----
 $BundledRapidDir = Join-Path $InternalDir "rapidocr"
 $RequiredBundleFiles = @(
     (Join-Path $BundledRapidDir "models\PP-OCRv6_det_small.onnx"),
     (Join-Path $BundledRapidDir "models\PP-OCRv6_rec_small.onnx"),
     (Join-Path $BundledRapidDir "config.yaml"),
     (Join-Path $BundledRapidDir "default_models.yaml"),
+    (Join-Path $BundledRapidDir "LICENSE"),
+    (Join-Path $BundledRapidDir "MODEL_LICENSES.md"),
     (Join-Path $InternalDir "THIRD-PARTY-NOTICES.md")
 )
 foreach ($ReqFile in $RequiredBundleFiles) {
@@ -40,10 +42,11 @@ foreach ($ReqFile in $RequiredBundleFiles) {
     }
 }
 
-# ---- Spaced-path zero-network RapidOCR + CTranslate2/SentencePiece smoke test ----
+# ---- Spaced-path zero-network FROZEN executable smoke test (RapidOCR + ONNX + CTranslate2 + SentencePiece) ----
 $SmokeRoot = Join-Path $Root ".pp\tmp\Ollama Voice Input"
-$SmokeInternal = Join-Path $SmokeRoot "_internal"
-$SmokeRapidDir = Join-Path $SmokeInternal "rapidocr"
+$SmokeExe = Join-Path $SmokeRoot "ollama-voice-input.exe"
+$SmokeOut = Join-Path $SmokeRoot "smoke-ocr.stdout.txt"
+$SmokeErr = Join-Path $SmokeRoot "smoke-ocr.stderr.txt"
 $SamplePng = Join-Path $Root "docs\site\assets\workbench-light.png"
 if (-not (Test-Path $SamplePng -PathType Leaf)) {
     throw "Missing OCR smoke sample image: $SamplePng"
@@ -51,53 +54,40 @@ if (-not (Test-Path $SamplePng -PathType Leaf)) {
 if (Test-Path $SmokeRoot) {
     Remove-Item -Recurse -Force $SmokeRoot
 }
-New-Item -ItemType Directory -Force -Path $SmokeInternal | Out-Null
-Copy-Item -Recurse -Force -Path $BundledRapidDir -Destination $SmokeRapidDir
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $SmokeRoot) | Out-Null
+Copy-Item -Recurse -Force -Path $BundleDir -Destination $SmokeRoot
+if (-not (Test-Path $SmokeExe -PathType Leaf)) {
+    throw "Missing staged frozen executable in spaced path: $SmokeExe"
+}
 
 $OrigHttpProxy = $env:HTTP_PROXY
 $OrigHttpsProxy = $env:HTTPS_PROXY
 $OrigAllProxy = $env:ALL_PROXY
 $OrigNoProxy = $env:NO_PROXY
 try {
-    # Force unroutable proxy to guarantee zero implicit network download during OCR/NMT smoke
+    # Force unroutable proxy to guarantee zero implicit network download inside the frozen bundle
     $env:HTTP_PROXY = "http://127.0.0.1:9"
     $env:HTTPS_PROXY = "http://127.0.0.1:9"
     $env:ALL_PROXY = "http://127.0.0.1:9"
     $env:NO_PROXY = ""
 
-    Write-Host "Running spaced-path offline RapidOCR + CTranslate2 smoke test in $SmokeRapidDir..."
-    $PySmoke = @'
-import re, sys
-from pathlib import Path
-import ctranslate2
-import sentencepiece
-import _ocr
-import _ocr_layout
-
-smoke_rapid = Path(sys.argv[1]).resolve()
-sample_png = Path(sys.argv[2]).resolve()
-models_dir = smoke_rapid / "models"
-det_model = models_dir / "PP-OCRv6_det_small.onnx"
-rec_model = models_dir / "PP-OCRv6_rec_small.onnx"
-assert det_model.is_file(), f"missing det model in spaced path: {det_model}"
-assert rec_model.is_file(), f"missing rec model in spaced path: {rec_model}"
-assert " " in str(models_dir), f"expected spaced smoke path: {models_dir}"
-
-assert hasattr(ctranslate2, "Translator"), "ctranslate2.Translator unavailable"
-assert hasattr(sentencepiece, "SentencePieceProcessor"), "sentencepiece.SentencePieceProcessor unavailable"
-
-engine = _ocr.RapidOcrEngine(model_dir=models_dir)
-png_bytes = sample_png.read_bytes()
-_w, _h, layout_text, blocks = _ocr_layout.extract_ocr_layout(png_bytes, recognize_fn=engine.recognize_rgb)
-assert len(blocks) > 0, "extract_ocr_layout returned empty blocks"
-assert re.search(r"[\u4e00-\u9fff]", layout_text), f"missing CJK in layout output: {layout_text[:120]!r}"
-assert re.search(r"[A-Za-z]{2,}", layout_text), f"missing English in layout output: {layout_text[:120]!r}"
-print(f"Windows bundled offline RapidOCR+NMT smoke OK: blocks={len(blocks)}, ctranslate2={ctranslate2.__version__}")
-'@
-    & python -c $PySmoke $SmokeRapidDir $SamplePng
-    if ($LASTEXITCODE -ne 0) {
-        throw "Windows spaced-path offline RapidOCR+NMT smoke failed with exit code $LASTEXITCODE"
+    Write-Host "Running spaced-path offline frozen executable smoke test: $SmokeExe --internal-smoke-ocr $SamplePng"
+    $Proc = Start-Process -FilePath $SmokeExe `
+        -ArgumentList @("--internal-smoke-ocr", $SamplePng) `
+        -WorkingDirectory $SmokeRoot `
+        -Wait -PassThru -NoNewWindow `
+        -RedirectStandardOutput $SmokeOut `
+        -RedirectStandardError $SmokeErr
+    $OutText = if (Test-Path $SmokeOut) { (Get-Content -Raw -Encoding utf8 $SmokeOut).Trim() } else { "" }
+    $ErrText = if (Test-Path $SmokeErr) { (Get-Content -Raw -Encoding utf8 $SmokeErr).Trim() } else { "" }
+    if ($Proc.ExitCode -ne 0) {
+        throw "Frozen executable --internal-smoke-ocr failed (exit $($Proc.ExitCode)): stdout=$OutText stderr=$ErrText"
     }
+    $Summary = $OutText | ConvertFrom-Json
+    if (-not $Summary.ok -or [int]$Summary.blocks -lt 1 -or -not $Summary.sentencepiece_ready) {
+        throw "Unexpected --internal-smoke-ocr summary: $OutText"
+    }
+    Write-Host "Windows frozen offline RapidOCR+NMT smoke OK: $OutText"
 } finally {
     if ($null -ne $OrigHttpProxy) { $env:HTTP_PROXY = $OrigHttpProxy } else { Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue }
     if ($null -ne $OrigHttpsProxy) { $env:HTTPS_PROXY = $OrigHttpsProxy } else { Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue }

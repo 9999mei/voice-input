@@ -170,6 +170,7 @@ def test_pyinstaller_spec_compiles_and_enforces_single_exe_isolated_asr_and_lgpl
     assert '(str(ROOT / "resources" / "ollama-voice-input.ico"), "resources")' in src
     for doc in ("LICENSE", "COMMERCIAL.md", "THIRD-PARTY-NOTICES.md"):
         assert f'(str(ROOT / "{doc}"), ".")' in src
+    assert 'distribution("rapidocr")' in src and "MODEL_LICENSES.md" in src
 
     # macOS Info.plist 关键权限与版本键
     for plist_key in (
@@ -196,8 +197,10 @@ def test_macos_and_windows_packaging_scripts_and_inno_setup():
         "plutil -lint",
         "Contents/Frameworks/_asr_runtime/runtimes/asr/server.py",
         "Contents/Resources/_asr_runtime/runtimes/asr/server.py",
-        "PP-OCRv6_det_small.onnx",
-        "PP-OCRv6_rec_small.onnx",
+        "models/PP-OCRv6_det_small.onnx",
+        "models/PP-OCRv6_rec_small.onnx",
+        "MODEL_LICENSES.md",
+        "--internal-smoke-ocr",
         "THIRD-PARTY-NOTICES.md",
         "ln -s /Applications",
         "hdiutil create",
@@ -234,7 +237,7 @@ def test_macos_and_windows_packaging_scripts_and_inno_setup():
     for forbidden in ("ollama-voice-input-window.exe", "IGNORE_SSL_ERRORS", "PYTHONHTTPSVERIFY", "SSL_CERT_FILE"):
         assert forbidden not in iss_src, f"installer.iss 违规包含 {forbidden!r}"
 
-    # Windows build.ps1 关键步骤（RapidOCR PP-OCRv6 随包校验 + 含空格零联网 RapidOCR/CTranslate2/SentencePiece 冒烟，严禁 Tesseract）
+    # Windows build.ps1 关键步骤（RapidOCR 模型与上游许可随包校验 + 拷贝完整冻结目录至含空格路径并直接执行冻结 exe --internal-smoke-ocr）
     ps1_src = WIN_BUILD.read_text(encoding="utf-8")
     for token in (
         "APP_VERSION",
@@ -245,23 +248,26 @@ def test_macos_and_windows_packaging_scripts_and_inno_setup():
         r"models\PP-OCRv6_rec_small.onnx",
         "config.yaml",
         "default_models.yaml",
+        '"LICENSE"',
+        '"MODEL_LICENSES.md"',
         "THIRD-PARTY-NOTICES.md",
         r".pp\tmp\Ollama Voice Input",
+        "Copy-Item -Recurse -Force -Path $BundleDir -Destination $SmokeRoot",
         "http://127.0.0.1:9",
-        "import ctranslate2",
-        "import sentencepiece",
-        "_ocr.RapidOcrEngine(model_dir=models_dir)",
-        "_ocr_layout.extract_ocr_layout",
+        "Start-Process -FilePath $SmokeExe",
+        '"--internal-smoke-ocr"',
+        "ConvertFrom-Json",
         r"docs\site\assets\workbench-light.png",
         '"/DMyAppVersion=$Version"',
         r"packaging\windows\installer.iss",
         "Ollama-Voice-Input-$Version-windows-x64-setup.exe",
     ):
         assert token in ps1_src, f"windows/build.ps1 缺少 {token!r}"
-    for forbidden in ("tesseract", "tessdata", "lept", "TESSDATA_PREFIX"):
+    # 严禁回归 Tesseract 或用构建环境 python -c 伪冒烟替代冻结 exe
+    for forbidden in ("tesseract", "tessdata", "lept", "TESSDATA_PREFIX", "_ocr.RapidOcrEngine", "_ocr_layout.extract_ocr_layout", "$PySmoke"):
         assert forbidden.lower() not in ps1_src.lower(), f"windows/build.ps1 违规残留 {forbidden!r}"
-    # 含空格路径零联网冒烟必须在编 Inno Setup 安装包之前完成
-    assert ps1_src.index("_ocr_layout.extract_ocr_layout") < ps1_src.index(r"packaging\windows\installer.iss")
+    # 含空格路径冻结 exe 冒烟必须在编 Inno Setup 安装包之前完成
+    assert ps1_src.index('"--internal-smoke-ocr"') < ps1_src.index(r"packaging\windows\installer.iss")
 
 
 def test_release_workflow_yaml_enforces_security_runners_checksums_and_tag_only_publish():

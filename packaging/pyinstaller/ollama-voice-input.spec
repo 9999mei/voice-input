@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import importlib.metadata
 import sys
 from pathlib import Path
 
@@ -74,6 +75,14 @@ for _pkg in (
     datas += _d
     binaries += _b
     hiddenimports += _h
+
+# 随包保留 RapidOCR dist-info 中的上游许可与 PP-OCRv6 模型归属声明（LICENSE / MODEL_LICENSES.md）
+_rapidocr_dist = importlib.metadata.distribution("rapidocr")
+for _dist_file in _rapidocr_dist.files or ():
+    if _dist_file.name in ("LICENSE", "MODEL_LICENSES.md"):
+        _lic_src = Path(str(_rapidocr_dist.locate_file(_dist_file)))
+        if _lic_src.is_file():
+            datas.append((str(_lic_src), "rapidocr"))
 
 if sys.platform in ("win32", "darwin"):
     datas += collect_data_files("_sounddevice_data")

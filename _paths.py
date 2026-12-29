@@ -27,6 +27,7 @@ INTERNAL_CHILD_GUARD_FLAG = "--internal-child-guard"
 INTERNAL_SERVER_FLAG = "--internal-server"
 INTERNAL_SETUP_WORKER_FLAG = "--internal-setup-worker"
 INTERNAL_WINDOW_FLAG = "--internal-window"
+INTERNAL_SMOKE_OCR_FLAG = "--internal-smoke-ocr"
 
 
 def resolve_program_root(
@@ -334,6 +335,7 @@ __all__ = [
     "INTERNAL_CHILD_GUARD_FLAG",
     "INTERNAL_SERVER_FLAG",
     "INTERNAL_SETUP_WORKER_FLAG",
+    "INTERNAL_SMOKE_OCR_FLAG",
     "INTERNAL_WINDOW_FLAG",
     "PROGRAM_ROOT",
     "RESOURCES_DIR",
