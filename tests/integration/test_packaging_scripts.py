@@ -256,6 +256,8 @@ def test_macos_and_windows_packaging_scripts_and_inno_setup():
         "http://127.0.0.1:9",
         "Start-Process -FilePath $SmokeExe",
         '"--internal-smoke-ocr"',
+        "$null -ne $RawOut",
+        "$null -ne $RawErr",
         "ConvertFrom-Json",
         r"docs\site\assets\workbench-light.png",
         '"/DMyAppVersion=$Version"',
@@ -263,7 +265,8 @@ def test_macos_and_windows_packaging_scripts_and_inno_setup():
         "Ollama-Voice-Input-$Version-windows-x64-setup.exe",
     ):
         assert token in ps1_src, f"windows/build.ps1 缺少 {token!r}"
-    # 严禁回归 Tesseract 或用构建环境 python -c 伪冒烟替代冻结 exe
+    # 严禁回归 Tesseract、构建环境 python -c 伪冒烟，以及空日志直接 (Get-Content ...).Trim() 崩脚本
+    assert not re.search(r"\(Get-Content[^)]*\)\.Trim\(", ps1_src), "build.ps1 不得对 Get-Content -Raw 结果直接调 .Trim()"
     for forbidden in ("tesseract", "tessdata", "lept", "TESSDATA_PREFIX", "_ocr.RapidOcrEngine", "_ocr_layout.extract_ocr_layout", "$PySmoke"):
         assert forbidden.lower() not in ps1_src.lower(), f"windows/build.ps1 违规残留 {forbidden!r}"
     # 含空格路径冻结 exe 冒烟必须在编 Inno Setup 安装包之前完成

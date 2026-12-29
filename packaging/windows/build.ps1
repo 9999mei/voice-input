@@ -3,7 +3,8 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $Root
 
-$Version = (& python -c "from _version import APP_VERSION; print(APP_VERSION)").Trim()
+$RawVersion = (& python -c "from _version import APP_VERSION; print(APP_VERSION)")
+$Version = if ($null -ne $RawVersion) { "$RawVersion".Trim() } else { "" }
 if (-not $Version) {
     throw "Failed to read APP_VERSION from _version.py"
 }
@@ -78,8 +79,10 @@ try {
         -Wait -PassThru -NoNewWindow `
         -RedirectStandardOutput $SmokeOut `
         -RedirectStandardError $SmokeErr
-    $OutText = if (Test-Path $SmokeOut) { (Get-Content -Raw -Encoding utf8 $SmokeOut).Trim() } else { "" }
-    $ErrText = if (Test-Path $SmokeErr) { (Get-Content -Raw -Encoding utf8 $SmokeErr).Trim() } else { "" }
+    $RawOut = if (Test-Path $SmokeOut -PathType Leaf) { Get-Content -Raw -Encoding utf8 $SmokeOut } else { $null }
+    $RawErr = if (Test-Path $SmokeErr -PathType Leaf) { Get-Content -Raw -Encoding utf8 $SmokeErr } else { $null }
+    $OutText = if ($null -ne $RawOut) { $RawOut.Trim() } else { "" }
+    $ErrText = if ($null -ne $RawErr) { $RawErr.Trim() } else { "" }
     if ($Proc.ExitCode -ne 0) {
         throw "Frozen executable --internal-smoke-ocr failed (exit $($Proc.ExitCode)): stdout=$OutText stderr=$ErrText"
     }

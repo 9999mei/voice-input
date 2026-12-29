@@ -414,6 +414,34 @@ def test_entry_daemon_internal_smoke_ocr_real_offline_and_failures(tmp_path: Pat
     assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG, str(sample)]) == 1
     assert "缺少随包 RapidOCR 模型" in capsys.readouterr().err
 
+    # 4) macOS .app 布局（_MEIPASS=Contents/Frameworks，模型实存于 Contents/Resources 并由 Frameworks 软链指向）→ 退出码 0；
+    #    但若软链指向包外宿主机目录则仍必须拒绝（退出码 1）
+    import shutil
+    import _ocr
+
+    real_det, real_rec = _ocr.resolve_model_paths()
+    mac_contents = tmp_path / "Ollama Voice Input.app" / "Contents"
+    mac_fw_models = mac_contents / "Frameworks" / "rapidocr" / "models"
+    mac_res_models = mac_contents / "Resources" / "rapidocr" / "models"
+    mac_fw_models.mkdir(parents=True)
+    mac_res_models.mkdir(parents=True)
+    shutil.copyfile(real_det, mac_res_models / _ocr.DET_MODEL_FILENAME)
+    shutil.copyfile(real_rec, mac_res_models / _ocr.REC_MODEL_FILENAME)
+    (mac_fw_models / _ocr.DET_MODEL_FILENAME).symlink_to(mac_res_models / _ocr.DET_MODEL_FILENAME)
+    (mac_fw_models / _ocr.REC_MODEL_FILENAME).symlink_to(mac_res_models / _ocr.REC_MODEL_FILENAME)
+    monkeypatch.setattr(sys, "_MEIPASS", str(mac_contents / "Frameworks"), raising=False)
+    assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG, str(sample)]) == 0
+    mac_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert mac_summary["ok"] is True and mac_summary["blocks"] > 0
+
+    outside_fw_models = tmp_path / "escape.app" / "Contents" / "Frameworks" / "rapidocr" / "models"
+    outside_fw_models.mkdir(parents=True)
+    (outside_fw_models / _ocr.DET_MODEL_FILENAME).symlink_to(real_det)
+    (outside_fw_models / _ocr.REC_MODEL_FILENAME).symlink_to(real_rec)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "escape.app" / "Contents" / "Frameworks"), raising=False)
+    assert entry.dispatch(["ollama-voice-input", INTERNAL_SMOKE_OCR_FLAG, str(sample)]) == 1
+    assert "越出当前程序包边界" in capsys.readouterr().err
+
 
 def test_sync_desktop_config_isolates_autostart_error_and_catches_real_configstore_errors(tmp_path: Path, monkeypatch):
     """R5：验证自启失败不阻塞主题同步，且使用真实 ConfigStore 覆盖坏 JSON 与读盘权限错误（均捕获 LogicError 不外逸）。"""

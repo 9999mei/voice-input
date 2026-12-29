@@ -93,6 +93,9 @@ def _run_smoke_ocr(rest: list[str]) -> int:
         import _ocr_layout
 
         root = resolve_program_root()
+        allowed_roots = [root]
+        if root.name == "Frameworks" and (root.parent / "Resources").is_dir():
+            allowed_roots.append((root.parent / "Resources").resolve())
         bundled_models = root / "rapidocr" / "models"
         is_frozen = bool(getattr(sys, "frozen", False))
         if is_frozen or bundled_models.is_dir():
@@ -100,8 +103,10 @@ def _run_smoke_ocr(rest: list[str]) -> int:
             rec_path = (bundled_models / _ocr.REC_MODEL_FILENAME).resolve()
             if not det_path.is_file() or not rec_path.is_file():
                 raise FileNotFoundError(f"缺少随包 RapidOCR 模型：{det_path} / {rec_path}")
-            if not det_path.is_relative_to(root) or not rec_path.is_relative_to(root):
-                raise RuntimeError(f"随包 RapidOCR 模型路径越出当前程序根 {root}：{det_path}")
+            if not any(det_path.is_relative_to(base) for base in allowed_roots) or not any(
+                rec_path.is_relative_to(base) for base in allowed_roots
+            ):
+                raise RuntimeError(f"随包 RapidOCR 模型路径越出当前程序包边界 {allowed_roots}：{det_path}")
             model_dir: Path | None = bundled_models
         else:
             det_path, rec_path = _ocr.resolve_model_paths()
