@@ -27,7 +27,6 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.polish_failed: 503,
     ErrorCode.translate_failed: 503,
     ErrorCode.ocr_failed: 503,
-    ErrorCode.ocr_language_missing: 503,
     ErrorCode.history_io: 500,
     ErrorCode.jobs_io: 500,
     ErrorCode.config_io: 500,

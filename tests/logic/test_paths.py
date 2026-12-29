@@ -75,7 +75,13 @@ def test_every_derived_path_hangs_off_its_root():
     assert p.temp_dir == d / "tmp"
     assert (p.children_record, p.setup_tasks) == (d / "run" / "children.json", d / "setup" / "tasks")
     assert p.ollama_binary == d / "runtimes" / "ollama" / OLLAMA_VERSION / "bin" / "ollama"
-    assert (p.ollama_models, p.asr_model_dir, p.hf_home) == (d / "models" / "ollama", d / "models" / "Qwen3-ASR-1.7B", d / "hf-home")
+    assert (p.ollama_models, p.asr_model_dir, p.nmt_models_dir, p.hf_home) == (
+        d / "models" / "ollama",
+        d / "models" / "Qwen3-ASR-1.7B",
+        d / "models" / "nmt",
+        d / "hf-home",
+    )
+    assert p.bundled_nmt_models_dir == PROGRAM_ROOT / "models" / "nmt"
     assert (p.uv_dir, p.python_dir) == (d / "runtimes" / "uv", d / "runtimes" / "python")
     assert (p.asr_python, p.asr_manifest) == (d / "runtimes/asr/venv/bin/python", d / "runtimes/asr/manifest.json")
     assert p.lock == Path("/run/user/1000") / f"{APP_ID}.lock"

@@ -354,7 +354,8 @@ def test_capture_flow_translate_reuses_selector_and_renders_inplace_blocks():
 
     flow.trigger_translate()
     assert len(selectors) == 1
-    assert selectors[0].frozen_png == _DEFAULT_SCREEN_PNG
+    assert isinstance(selectors[0].frozen_png, ScreenCapture)
+    assert selectors[0].frozen_png.png_bytes == _DEFAULT_SCREEN_PNG
     assert selectors[0].mode_label == "截屏原位翻译"
     assert selectors[0].rect == (0, 0, 1920, 1080)
     assert flow._test_screen_calls == [1]  # type: ignore[attr-defined]
@@ -769,7 +770,7 @@ def test_capture_flow_old_overlay_dismiss_cancellation_and_exception_cleanup():
 
     # 3. 在 capture_screen 执行中取消 → 丢弃迟到全屏图，不开框选器
     flow._sleep = lambda _d: None
-    flow.capture_screen = lambda: (flow.close_overlay(), ScreenCapture(_DEFAULT_SCREEN_PNG, (0, 0, 1920, 1080)))[1]
+    flow.capture_screen = lambda: (flow.close_overlay(), ScreenCapture(png_bytes=_DEFAULT_SCREEN_PNG, virtual_rect=(0, 0, 1920, 1080)))[1]
     flow.trigger_ocr()
     assert len(selectors) == before_sel_count
     assert flow.overlay_active() is False
@@ -879,7 +880,7 @@ def test_ui_bridge_configure_qt_platform_env_and_open_frozen_selector(monkeypatc
     configure_qt_platform_env()
     assert "QT_QPA_PLATFORM" not in os.environ
 
-    # 5. open_frozen_selector：透传 frozen_png；单屏 showFullScreen、多屏 show，且顺序严格为 show* -> raise_ -> activateWindow -> repaint
+    # 5. open_frozen_selector：透传 frozen_capture；单屏 showFullScreen、多屏 show，且顺序严格为 show* -> raise_ -> activateWindow -> repaint
     calls: list[str] = []
     seen_kwargs: list[dict] = []
 
@@ -905,10 +906,11 @@ def test_ui_bridge_configure_qt_platform_env_and_open_frozen_selector(monkeypatc
     single_app = type("SingleApp", (), {"screens": lambda self: [object()]})()
     on_sel = lambda _rect: None
     on_cancel = lambda: None
-    sel1 = open_frozen_selector(single_app, DummySelector, b"frozen-png", (0, 0, 1920, 1080), "截屏原位翻译", on_sel, on_cancel)
+    cap1 = ScreenCapture(virtual_rect=(0, 0, 1920, 1080), pixel_size=(1, 1), raw_bgra=b"\x10\x20\x30\xff")
+    sel1 = open_frozen_selector(single_app, DummySelector, cap1, (0, 0, 1920, 1080), "截屏原位翻译", on_sel, on_cancel)
     assert isinstance(sel1, DummySelector)
     assert seen_kwargs[-1] == {
-        "frozen_png": b"frozen-png",
+        "frozen_capture": cap1,
         "virtual_geometry": (0, 0, 1920, 1080),
         "mode_label": "截屏原位翻译",
         "on_selected": on_sel,
@@ -918,8 +920,9 @@ def test_ui_bridge_configure_qt_platform_env_and_open_frozen_selector(monkeypatc
 
     calls.clear()
     multi_app = type("MultiApp", (), {"screens": lambda self: [object(), object()]})()
-    open_frozen_selector(multi_app, DummySelector, b"frozen-png-2", (-1920, 0, 3840, 1080), "纯 OCR 识别", on_sel, on_cancel)
-    assert seen_kwargs[-1]["frozen_png"] == b"frozen-png-2"
+    cap2 = ScreenCapture(virtual_rect=(-1920, 0, 3840, 1080), pixel_size=(1, 1), raw_bgra=b"\x40\x50\x60\xff")
+    open_frozen_selector(multi_app, DummySelector, cap2, (-1920, 0, 3840, 1080), "纯 OCR 识别", on_sel, on_cancel)
+    assert seen_kwargs[-1]["frozen_capture"] == cap2
     assert calls == ["show", "raise_", "activateWindow", "repaint"]
 
     # 6. open_translate_overlay：全屏透明浮窗与框选器同一显示方式；模式、虚拟桌面几何与回调按契约 D 透传并同步 repaint

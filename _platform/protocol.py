@@ -14,10 +14,20 @@ VirtualRect = tuple[int, int, int, int]
 
 @dataclass(frozen=True)
 class ScreenCapture:
-    """整屏（含多显示器虚拟桌面）抓屏快照：`virtual_rect` 为 `(left, top, width, height)`。"""
+    """整屏（含多显示器虚拟桌面）抓屏快照：`virtual_rect` 为 `(left, top, width, height)`。
 
-    png_bytes: bytes
-    virtual_rect: tuple[int, int, int, int]
+    - 内存直切路径（`mss`）：填充 `raw_bgra` 与 `pixel_size=(w, h)`，`png_bytes=b""`（零全屏 PNG 编解码）；
+    - 原生文件兜底路径（Wayland Portal / macOS `screencapture`）：填充 `png_bytes` 与 `pixel_size=(w, h)`。
+    """
+
+    virtual_rect: VirtualRect
+    pixel_size: tuple[int, int] = (0, 0)
+    raw_bgra: bytes = b""
+    png_bytes: bytes = b""
+
+    @property
+    def has_image(self) -> bool:
+        return bool(self.raw_bgra) or bool(self.png_bytes)
 
 
 @dataclass(frozen=True)
@@ -131,12 +141,11 @@ class PlatformAdapter(Protocol):
 
 
 def capture_screen_mss(mss_factory=None) -> ScreenCapture:
-    """使用 `mss` 截取全虚拟桌面（`sct.monitors[0]`）并编码为 PNG，返回 `ScreenCapture`。
+    """使用 `mss` 截取全虚拟桌面（`sct.monitors[0]`）直接保留内存 BGRA 像素缓冲，消除全屏 PNG 重复编解码。
 
-    当 `sct.monitors` 缺失、首项尺寸非法或 PNG 编码为空时显式抛 `RuntimeError`。
+    当 `sct.monitors` 缺失、尺寸非法或 BGRA 缓冲为空/长度不符时显式抛 `RuntimeError`。
     """
     import mss
-    import mss.tools
 
     factory = mss.mss if mss_factory is None else mss_factory
     with factory() as sct:
@@ -152,47 +161,82 @@ def capture_screen_mss(mss_factory=None) -> ScreenCapture:
             raise RuntimeError(f"mss monitors[0] 尺寸非法: {mon!r}")
         box = {"left": mon_left, "top": mon_top, "width": mon_w, "height": mon_h}
         shot = sct.grab(box)
-        png_bytes = mss.tools.to_png(shot.rgb, shot.size)
-        if not png_bytes:
-            raise RuntimeError("mss 全屏截图编码 PNG 返回空字节")
+        size = getattr(shot, "size", None)
+        if not isinstance(size, (tuple, list)) or len(size) != 2:
+            raise RuntimeError(f"mss 全屏截图尺寸非法: {size!r}")
+        img_w, img_h = int(size[0]), int(size[1])
+        if img_w <= 0 or img_h <= 0:
+            raise RuntimeError(f"mss 全屏截图尺寸非法: {(img_w, img_h)!r}")
+        raw_bgra = bytes(getattr(shot, "bgra", b"") or b"")
+        expected = img_w * img_h * 4
+        if len(raw_bgra) != expected:
+            raise RuntimeError(f"mss 全屏截图 BGRA 缓冲异常（收到 {len(raw_bgra)} 字节，期望 {expected} 字节）")
         return ScreenCapture(
-            png_bytes=png_bytes,
             virtual_rect=(mon_left, mon_top, mon_w, mon_h),
+            pixel_size=(img_w, img_h),
+            raw_bgra=raw_bgra,
         )
 
 
-def crop_png_region(
-    png_bytes: bytes,
+def _compute_crop_box(
+    img_w: int,
+    img_h: int,
     virtual_rect: VirtualRect,
     region: VirtualRect,
-) -> bytes:
-    """按逻辑虚拟桌面矩形与物理 PNG 尺寸比例，精确裁切选区 `(x, y, w, h)` 为 PNG 字节。"""
-    import io
-
-    from PIL import Image
-
-    if not png_bytes:
-        raise ValueError("待裁切截图 PNG 不能为空")
+) -> tuple[int, int, int, int]:
     vx, vy, vw, vh = (int(v) for v in virtual_rect)
     rx, ry, rw, rh = (int(v) for v in region)
     if vw <= 0 or vh <= 0:
         raise ValueError(f"virtual_rect 宽高必须大于 0，收到 {virtual_rect!r}")
     if rw <= 0 or rh <= 0:
         raise ValueError(f"region 宽高必须大于 0，收到 {region!r}")
+    if img_w <= 0 or img_h <= 0:
+        raise RuntimeError(f"截图图像尺寸非法: {(img_w, img_h)!r}")
+    scale_x = img_w / float(vw)
+    scale_y = img_h / float(vh)
+    lx0 = rx - vx
+    ly0 = ry - vy
+    px0 = max(0, min(img_w - 1, int(round(lx0 * scale_x))))
+    py0 = max(0, min(img_h - 1, int(round(ly0 * scale_y))))
+    px1 = max(px0 + 1, min(img_w, int(round((lx0 + rw) * scale_x))))
+    py1 = max(py0 + 1, min(img_h, int(round((ly0 + rh) * scale_y))))
+    return px0, py0, px1, py1
 
-    with Image.open(io.BytesIO(png_bytes)) as img:
+
+def crop_capture_region(
+    capture: ScreenCapture,
+    virtual_rect: VirtualRect,
+    region: VirtualRect,
+) -> bytes:
+    """按逻辑虚拟桌面矩形与物理像素尺寸比例，从 `ScreenCapture`（内存 BGRA 优先，回退 PNG）精确裁切选区并编码为 PNG。"""
+    import io
+
+    from PIL import Image
+
+    if not isinstance(capture, ScreenCapture) or not capture.has_image:
+        raise ValueError("待裁切截图不能为空")
+
+    if capture.raw_bgra:
+        img_w, img_h = (int(v) for v in capture.pixel_size)
+        expected = img_w * img_h * 4
+        if img_w <= 0 or img_h <= 0 or len(capture.raw_bgra) != expected:
+            raise ValueError(
+                f"BGRA 截图尺寸与字节数不匹配：pixel_size={capture.pixel_size!r}, bytes={len(capture.raw_bgra)}"
+            )
+        box = _compute_crop_box(img_w, img_h, virtual_rect, region)
+        img = Image.frombuffer("RGB", (img_w, img_h), capture.raw_bgra, "raw", "BGRX", 0, 1)
+        cropped = img.crop(box)
+        buf = io.BytesIO()
+        cropped.save(buf, format="PNG")
+        out = buf.getvalue()
+        if not out:
+            raise RuntimeError("裁切区域编码 PNG 返回空字节")
+        return out
+
+    with Image.open(io.BytesIO(capture.png_bytes)) as img:
         img_w, img_h = img.size
-        if img_w <= 0 or img_h <= 0:
-            raise RuntimeError("截图图像尺寸非法")
-        scale_x = img_w / float(vw)
-        scale_y = img_h / float(vh)
-        lx0 = rx - vx
-        ly0 = ry - vy
-        px0 = max(0, min(img_w - 1, int(round(lx0 * scale_x))))
-        py0 = max(0, min(img_h - 1, int(round(ly0 * scale_y))))
-        px1 = max(px0 + 1, min(img_w, int(round((lx0 + rw) * scale_x))))
-        py1 = max(py0 + 1, min(img_h, int(round((ly0 + rh) * scale_y))))
-        cropped = img.crop((px0, py0, px1, py1))
+        box = _compute_crop_box(img_w, img_h, virtual_rect, region)
+        cropped = img.crop(box)
         buf = io.BytesIO()
         cropped.save(buf, format="PNG")
         out = buf.getvalue()

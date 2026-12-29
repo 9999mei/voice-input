@@ -317,6 +317,27 @@ def decode_opaque_png(png_bytes: bytes, *, label: str = "png") -> QImage:
     return opaque
 
 
+def decode_capture_image(capture: object, *, label: str = "frozen_capture") -> QImage:
+    """将全屏抓拍（带 `raw_bgra`/`pixel_size`/`png_bytes` 属性的对象或 PNG 字节）转为不透明 QImage；BGRA 内存直读零 PNG 解码。"""
+    if hasattr(capture, "raw_bgra") and hasattr(capture, "png_bytes"):
+        raw_bgra = getattr(capture, "raw_bgra")
+        if raw_bgra:
+            pixel_size = getattr(capture, "pixel_size", (0, 0))
+            img_w, img_h = (int(v) for v in pixel_size)
+            expected = img_w * img_h * 4
+            if img_w <= 0 or img_h <= 0 or len(raw_bgra) != expected:
+                raise ValueError(
+                    f"{label} BGRA 尺寸与字节数不匹配：pixel_size={pixel_size!r}, bytes={len(raw_bgra)}"
+                )
+            # 小端下 mss BGRA 内存序 [B,G,R,A] 与 Qt Format_RGB32 (0xffRRGGBB) 逐字节一致且强制不透明；.copy() 持有独立内存
+            return QImage(raw_bgra, img_w, img_h, img_w * 4, QImage.Format.Format_RGB32).copy()
+        png_bytes = getattr(capture, "png_bytes")
+        if png_bytes:
+            return decode_opaque_png(png_bytes, label=label)
+        raise ValueError(f"{label} 不能为空")
+    return decode_opaque_png(capture, label=label)  # type: ignore[arg-type]
+
+
 def make_font(
     *,
     pixel_size: int = FS_MD,

@@ -15,6 +15,7 @@ from _contracts import (
     AppConfig,
     AppConfigUpdate,
     AppConfigView,
+    AsrSetupStatus,
     AudioInputDevice,
     AudioInputListResponse,
     ComponentName,
@@ -26,6 +27,11 @@ from _contracts import (
     ErrorCode,
     HistoryPolish,
     HistoryRecord,
+    InstallAllState,
+    InstallAllStatus,
+    InstallStep,
+    InstallStepKind,
+    InstallStepState,
     JobAckRequest,
     JobQueryFound,
     JobQueryResponseEnvelope,
@@ -39,19 +45,11 @@ from _contracts import (
     LogReadResponse,
     LogSourceInfo,
     LogSourceListResponse,
-    OCR_PREPROCESS_MAX_ENABLED,
-    OCR_PREPROCESS_STARTER_TEMPLATES,
-    OcrAttemptSummary,
-    OcrBinarizeMode,
+    NmtSetupStatus,
     OcrInplaceResponse,
-    OcrPreprocessParams,
-    OcrPreprocessPreset,
-    OcrPreprocessPreviewResponse,
-    OcrPreprocessStarterTemplate,
-    OcrRunMeta,
-    OcrRunMode,
     OcrTranslateMode,
     OcrTranslateResponse,
+    OllamaSetupStatus,
     PolishResponse,
     ProductBusyEvent,
     ProductComponentCommandEvent,
@@ -71,6 +69,9 @@ from _contracts import (
     SessionClosedReason,
     SessionPartialEvent,
     SessionSSEEventEnvelope,
+    SetupCheckResponse,
+    SetupComponentState,
+    SetupTaskKind,
     SttResponse,
     TranslateDirectionMode,
     TranslateRequest,
@@ -447,14 +448,17 @@ def test_resend_request_requires_original_job_id():
 
 def test_ui_theme_and_audio_input_contracts():
     cfg = AppConfig()
-    assert cfg.ui_theme == "light"
+    assert cfg.ui_theme == "system"
     assert cfg.audio_input_device == ""
+    assert AppConfig(ui_theme="light").ui_theme == "light"
+    assert AppConfig(ui_theme="dark").ui_theme == "dark"
     with pytest.raises(ValidationError):
         AppConfig(ui_theme="sepia")  # type: ignore[arg-type]
 
     upd_clear = AppConfigUpdate(ui_theme="dark", audio_input_device="")
     assert upd_clear.ui_theme == "dark"
     assert upd_clear.audio_input_device == ""
+    assert AppConfigUpdate(ui_theme="system").ui_theme == "system"
     with pytest.raises(ValidationError):
         AppConfigUpdate(ui_theme="blue")  # type: ignore[arg-type]
 
@@ -470,7 +474,7 @@ def test_ui_theme_and_audio_input_contracts():
         autostart_enabled=True,
         ollama_model="qwen3.5:4b",
     )
-    assert view.ui_theme == "light" and view.audio_input_device == ""
+    assert view.ui_theme == "system" and view.audio_input_device == ""
 
     dev = AudioInputDevice(name="USB Mic", hostapi="Windows DirectSound", is_default=True)
     assert dev.model_dump() == {"name": "USB Mic", "hostapi": "Windows DirectSound", "is_default": True}
@@ -626,162 +630,73 @@ def test_logs_and_about_models_and_openapi_registration():
         assert enum_name in schemas
 
 
-def test_ocr_preprocess_contracts_validation_starters_and_openapi_registration():
-    assert OCR_PREPROCESS_MAX_ENABLED == 3
-
-    default_params = OcrPreprocessParams()
-    assert default_params.model_dump() == {
-        "invert": False,
-        "contrast": 1.0,
-        "brightness": 1.0,
-        "sharpen": 0.0,
-        "binarize_mode": "off",
-        "threshold": 128,
-    }
-    # 边界合法值
-    OcrPreprocessParams(invert=True, contrast=0.5, brightness=0.5, sharpen=0.0, binarize_mode=OcrBinarizeMode.otsu, threshold=0)
-    OcrPreprocessParams(invert=False, contrast=3.0, brightness=2.0, sharpen=3.0, binarize_mode=OcrBinarizeMode.manual, threshold=255)
-
-    # 越界、NaN/Inf 与未知字段一律拒绝
-    for bad_payload in (
-        {"contrast": 0.49},
-        {"contrast": 3.01},
-        {"contrast": float("nan")},
-        {"contrast": float("inf")},
-        {"brightness": 0.49},
-        {"brightness": 2.01},
-        {"brightness": float("-inf")},
-        {"sharpen": -0.1},
-        {"sharpen": 3.1},
-        {"sharpen": float("nan")},
-        {"binarize_mode": "adaptive"},
-        {"threshold": -1},
-        {"threshold": 256},
-        {"extra_key": 1},
-    ):
-        with pytest.raises(ValidationError):
-            OcrPreprocessParams.model_validate(bad_payload)
-
-    # 预设 strip 规范化与空/超长拒绝
-    preset = OcrPreprocessPreset(id="  p1  ", name="  深底终端  ", enabled=True, invert=True, contrast=1.65)
-    assert preset.id == "p1" and preset.name == "深底终端" and preset.enabled is True
-    for bad_preset in (
-        {"id": "   ", "name": "ok"},
-        {"id": "p1", "name": "   "},
-        {"id": "x" * 65, "name": "ok"},
-        {"id": "p1", "name": "名" * 49},
-    ):
-        with pytest.raises(ValidationError):
-            OcrPreprocessPreset.model_validate(bad_preset)
-
-    # 3 套内置起步参考模板单源校验
-    assert [tpl.key for tpl in OCR_PREPROCESS_STARTER_TEMPLATES] == [
-        "dark_invert",
-        "low_contrast",
-        "strong_binary",
-    ]
-    assert [tpl.label for tpl in OCR_PREPROCESS_STARTER_TEMPLATES] == [
-        "深底反色",
-        "低对比增强",
-        "强黑白二值化",
-    ]
-    assert OCR_PREPROCESS_STARTER_TEMPLATES[0].params.invert is True
-    assert OCR_PREPROCESS_STARTER_TEMPLATES[2].params.binarize_mode == OcrBinarizeMode.otsu
-
-    # 3 条启用 + 1 条停用合法；重复 id 与启用第 4 条均被拒绝
-    valid_four = [
-        OcrPreprocessPreset(id="p1", name="预设1", enabled=True),
-        OcrPreprocessPreset(id="p2", name="预设2", enabled=True),
-        OcrPreprocessPreset(id="p3", name="预设3", enabled=True),
-        OcrPreprocessPreset(id="p4", name="预设4", enabled=False),
-    ]
-    assert len(AppConfig(ocr_preprocess_presets=valid_four).ocr_preprocess_presets) == 4
-    assert len(AppConfigUpdate(ocr_preprocess_presets=valid_four).ocr_preprocess_presets or []) == 4
-
-    with pytest.raises(ValidationError, match="最多同时启用 3 个预处理预设"):
-        AppConfigUpdate(
-            ocr_preprocess_presets=[
-                OcrPreprocessPreset(id=f"p{i}", name=f"预设{i}", enabled=True) for i in range(1, 5)
-            ]
-        )
-    with pytest.raises(ValidationError, match="不能重复"):
-        AppConfig(
-            ocr_preprocess_presets=[
-                OcrPreprocessPreset(id="dup", name="A", enabled=True),
-                OcrPreprocessPreset(id="dup", name="B", enabled=False),
-            ]
-        )
-    with pytest.raises(ValidationError):
-        AppConfigUpdate.model_validate({"ocr_preprocess_starter_templates": []})
-
-    # AppConfigView 兼容旧构造并默认携带 3 套只读起步模板
-    view = AppConfigView(
-        polish_enabled=False,
-        custom_keywords=[],
-        translate_lang_pair="zh-en",
-        translate_auto_enabled=True,
-        hotkey_voice="ctrl+alt+z",
-        hotkey_screenshot="ctrl+alt+x",
-        hotkey_repeat="ctrl+alt+r",
-        hotkey_annotate="ctrl+alt+a",
-        autostart_enabled=True,
-        ollama_model="qwen3.5:4b",
-    )
-    assert view.ocr_preprocess_presets == []
-    assert [t.key for t in view.ocr_preprocess_starter_templates] == ["dark_invert", "low_contrast", "strong_binary"]
-
-    # OcrRunMeta / OcrPreprocessPreviewResponse / OCR 响应扩展校验
-    meta = OcrRunMeta(
-        run_mode=OcrRunMode.preset_chain,
-        matched_preset_id="p1",
-        matched_preset_name="深底终端",
-        matched_rank=1,
-        confidence=92,
-        elapsed_ms=210,
-        early_stopped=True,
-        fallback_to_original=False,
-        attempts=[
-            OcrAttemptSummary(
-                preset_id="p1",
-                label="#1 深底终端",
-                rank=1,
-                confidence=92,
-                score=88.5,
-                valid_chars=24,
-                accepted=True,
-            )
-        ],
-    )
-    tr_resp = OcrTranslateResponse(text="hi", ocr_text="hi", mode=OcrTranslateMode.raw, ocr_meta=meta)
-    in_resp = OcrInplaceResponse(
-        text="hi", ocr_text="hi", mode=OcrTranslateMode.raw, image_width=100, image_height=40, ocr_meta=meta
-    )
-    assert tr_resp.ocr_meta == meta and in_resp.ocr_meta == meta
-
-    preview = OcrPreprocessPreviewResponse(
-        image_base64="AAAA",
-        image_width=100,
-        image_height=50,
-        preview_width=200,
-        preview_height=100,
-        otsu_threshold=132,
-    )
-    assert preview.ok is True and preview.media_type == "image/png" and preview.otsu_threshold == 132
-    with pytest.raises(ValidationError):
-        OcrPreprocessPreviewResponse.model_validate({**preview.model_dump(), "otsu_threshold": 256})
-
-    registered = set(contract_models())
-    expected_models = {
-        OcrPreprocessParams,
-        OcrPreprocessPreset,
-        OcrPreprocessStarterTemplate,
-        OcrAttemptSummary,
-        OcrRunMeta,
-        OcrPreprocessPreviewResponse,
-    }
-    assert expected_models.issubset(registered)
+def test_nmt_setup_and_six_step_install_all_contracts_and_ocr_cleanup():
+    # 旧 OCR 预处理契约与 ocr_language_missing 已彻底移除
+    assert not hasattr(ErrorCode, "ocr_language_missing")
     schemas = build_openapi_skeleton()["components"]["schemas"]
-    for model in expected_models:
-        assert model.__name__ in schemas
-    for enum_name in ("OcrBinarizeMode", "OcrRunMode"):
-        assert enum_name in schemas
+    for removed in (
+        "OcrPreprocessParams",
+        "OcrPreprocessPreset",
+        "OcrPreprocessStarterTemplate",
+        "OcrAttemptSummary",
+        "OcrRunMeta",
+        "OcrPreprocessPreviewResponse",
+        "OcrBinarizeMode",
+        "OcrRunMode",
+    ):
+        assert removed not in schemas, removed
+
+    # OCR 响应不再含 ocr_meta（extra=forbid 拒绝旧键）
+    tr_resp = OcrTranslateResponse(text="hi", ocr_text="hi", mode=OcrTranslateMode.raw)
+    in_resp = OcrInplaceResponse(text="hi", ocr_text="hi", mode=OcrTranslateMode.raw, image_width=100, image_height=40)
+    assert tr_resp.ok is True and in_resp.ok is True
+    with pytest.raises(ValidationError):
+        OcrTranslateResponse.model_validate({"text": "hi", "ocr_text": "hi", "mode": "raw", "ocr_meta": None})
+    with pytest.raises(ValidationError):
+        AppConfigUpdate.model_validate({"ocr_preprocess_presets": []})
+
+    # B2：InstallStepKind.nmt_download 置首（Step 1）与 SetupTaskKind.nmt_download / NmtSetupStatus / SetupCheckResponse.nmt
+    assert list(InstallStepKind) == [
+        InstallStepKind.nmt_download,
+        InstallStepKind.ollama_install,
+        InstallStepKind.wait_ollama,
+        InstallStepKind.ollama_pull,
+        InstallStepKind.asr_runtime_install,
+        InstallStepKind.asr_download,
+    ]
+    assert SetupTaskKind.nmt_download.value == "nmt_download"
+
+    nmt_status = NmtSetupStatus(
+        status=SetupComponentState.ready,
+        models_present=True,
+        missing_pairs=[],
+        size_label="161.9 MB",
+        message="本地截屏翻译模型已就绪",
+    )
+    install_all = InstallAllStatus(
+        state=InstallAllState.idle,
+        steps=[InstallStep(kind=kind, state=InstallStepState.pending) for kind in InstallStepKind],
+    )
+    check = SetupCheckResponse(
+        session_type="windows",
+        asr=AsrSetupStatus(status=SetupComponentState.missing, weights_present=False, sidecar_running=False),
+        ollama=OllamaSetupStatus(installed=False, running=False, model_status=SetupComponentState.missing),
+        nmt=nmt_status,
+        capabilities=[],
+        install_all=install_all,
+    )
+    assert check.nmt.models_present is True
+    assert NmtSetupStatus in set(contract_models())
+    assert "NmtSetupStatus" in schemas
+    assert "nmt" in schemas["SetupCheckResponse"]["properties"]
+
+    # 旧 5 步列表被 InstallAllStatus 拒绝（需经 setup_sequence 显式迁移）
+    with pytest.raises(ValidationError):
+        InstallAllStatus(
+            state=InstallAllState.idle,
+            steps=[
+                InstallStep(kind=kind, state=InstallStepState.pending)
+                for kind in InstallStepKind
+                if kind != InstallStepKind.nmt_download
+            ],
+        )

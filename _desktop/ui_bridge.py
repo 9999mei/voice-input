@@ -54,15 +54,15 @@ def query_virtual_screen_rect(app) -> RectTuple | None:
 def open_frozen_selector(
     app,
     selector_cls,
-    frozen_png: bytes,
+    frozen_capture,
     rect: RectTuple | None,
     mode_label: str,
     on_selected: Callable[[RectTuple], None],
     on_cancelled: Callable[[], None],
 ):
-    """打开冻结全屏红十字框选器（展示已抓拍的整屏静态图，单屏 showFullScreen 杜绝顶栏/Dock 压扁跳动）。"""
+    """打开冻结全屏红十字框选器（直读内存 ScreenCapture 或 PNG，单屏 showFullScreen 杜绝顶栏/Dock 压扁跳动）。"""
     sel = selector_cls(
-        frozen_png=frozen_png,
+        frozen_capture=frozen_capture,
         virtual_geometry=rect,
         mode_label=mode_label,
         on_selected=on_selected,

@@ -22,12 +22,12 @@ from _hotkey import (
     canonical_key,
     parse_hotkey_win32,
 )
+from _ocr import probe_ocr_engine
 from _platform._common import (
     always_false,
     check_focus_and_self_guard,
     noop,
     play_beep as common_play_beep,
-    probe_ocr_capabilities,
 )
 from _platform._pynput_hotkeys import PynputHotkeyRig
 from _platform._win32_api import (
@@ -236,7 +236,7 @@ class WindowsPlatformAdapter:
         sleep: Callable[[float], None] = time.sleep,
         prefer_unicode: bool = True,
         which: Callable[[str], str | None] = shutil.which,
-        ocr_languages: Callable[[], list[str]] | None = None,
+        ocr_probe: Callable[[], SetupCapability] | None = None,
         reg_api=None,
     ) -> None:
         self._win32_api = win32_api
@@ -246,7 +246,7 @@ class WindowsPlatformAdapter:
         self._sleep = sleep
         self._prefer_unicode = prefer_unicode
         self._which = which
-        self._ocr_languages = ocr_languages
+        self._ocr_probe = probe_ocr_engine if ocr_probe is None else ocr_probe
         self._reg_api = reg_api
         self._inject_lock = threading.Lock()
 
@@ -464,8 +464,8 @@ class WindowsPlatformAdapter:
             SetupCapability(id="win32_input", label="Windows 输入与剪贴板 (Win32)", available=win32_ok, required=True, detail=win32_detail),
             SetupCapability(id="win32_capture", label="Windows 多屏抓屏 (mss)", available=mss_ok, required=True, detail=mss_detail),
             SetupCapability(id="win32_hotkeys", label="Windows 全局热键监听", available=pynput_ok, required=True, detail=pynput_detail),
+            self._ocr_probe(),
         ]
-        caps.extend(probe_ocr_capabilities(self._ocr_languages, missing_prefix="tesseract 缺少"))
         return caps
 
     def play_beep(self, freq: float = 440, duration: float = 0.1, volume: float = 0.3) -> None:

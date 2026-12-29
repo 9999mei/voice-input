@@ -174,6 +174,16 @@ class AppPaths:
         return self.data_root / "models" / "Qwen3-ASR-1.7B"
 
     @property
+    def nmt_models_dir(self) -> Path:
+        """用户数据根下的本地轻量截屏翻译 NMT 模型目录（含 en_zh / zh_en 子目录）。"""
+        return self.data_root / "models" / "nmt"
+
+    @property
+    def bundled_nmt_models_dir(self) -> Path:
+        """程序根下可选预置的本地 NMT 模型目录（离线分发时优先兼容查找）。"""
+        return self.program_root / "models" / "nmt"
+
+    @property
     def hf_home(self) -> Path:
         return self.data_root / "hf-home"
 

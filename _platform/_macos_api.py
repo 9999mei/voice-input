@@ -151,7 +151,11 @@ class RealMacOSSystemApi:
                 width, height = png_dimensions(shot_path)
                 if width <= 0 or height <= 0:
                     raise RuntimeError(f"screencapture 全屏截屏图像尺寸非法: {(width, height)!r}")
-                return ScreenCapture(png_bytes=png_bytes, virtual_rect=(0, 0, width, height))
+                return ScreenCapture(
+                    virtual_rect=(0, 0, width, height),
+                    pixel_size=(width, height),
+                    png_bytes=png_bytes,
+                )
             finally:
                 shot_path.unlink(missing_ok=True)
 

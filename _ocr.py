@@ -1,301 +1,298 @@
-"""Tesseract OCR 能力封装。缺语言包必须显式失败，不在本层安装或下载语言包。"""
+"""常驻内存 RapidOCR（ONNX Runtime）逻辑层封装：零子进程冷启、零联网依赖内置 PP-OCRv6 模型。
+
+- 默认显式绑定 `rapidocr` wheel 内置的 `PP-OCRv6_det_small.onnx` 与 `PP-OCRv6_rec_small.onnx`，完全绕过运行时联网下载；
+- `RapidOCR.__call__` 内部会更新实例参数，所有懒加载与推理调用均受 `threading.Lock` 保护；
+- 采用 `Det.limit_type="max", Det.limit_side_len=1920, Global.use_cls=False, Det.unclip_ratio=1.3, Rec.rec_batch_num=4`，
+  避免窄条选区被按短边放大导致耗时飙升，同时保留词级框供 `_ocr_segment` 做精确分块与软/硬换行判定。
+"""
 from __future__ import annotations
 
 import os
-import re
-import shutil
-import subprocess
-import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
-from PIL import Image
+import numpy as np
 
-from _contracts import ErrorCode, LogicError
-from _paths import PROGRAM_ROOT
-from _platform.child_process import windows_subprocess_kwargs
-from _platform.detect import detect_os
-from _platform.protocol import OsName
+from _contracts import ErrorCode, LogicError, SetupCapability
 
-DEFAULT_OCR_LANG = "chi_sim+chi_tra+eng"
-DEFAULT_OCR_LANGS = DEFAULT_OCR_LANG
-# 默认识别语言的能力项标签：设置页与各平台能力自检都经 default_ocr_languages() 从 DEFAULT_OCR_LANG 派生
-OCR_LANG_LABELS = {"chi_sim": "OCR 简体中文", "chi_tra": "OCR 繁体中文", "eng": "OCR 英文"}
-OCR_TIMEOUT_S = 30
-
-_lang_cache_lock = threading.Lock()
-_cached_languages: tuple[str, ...] | None = None
-_LANG_CODE_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
-# 识别的输入图与输出都用临时目录（cwd）里的相对 ASCII 文件名：tesseract 是窄字符 main，绝对路径按 ANSI 代码页转换，
-# 非 ASCII 用户名下的临时目录会读不到；也不走 stdin/stdout，Windows 构建是否把它们设成二进制模式无法验证
-_INPUT_NAME = "input.png"
-_OUTPUT_BASE = "output"
+DET_MODEL_FILENAME = "PP-OCRv6_det_small.onnx"
+REC_MODEL_FILENAME = "PP-OCRv6_rec_small.onnx"
+DEFAULT_DET_LIMIT_SIDE_LEN = 1920
+DEFAULT_MAX_SIDE_LEN = 4096
+DEFAULT_UNCLIP_RATIO = 1.3
+DEFAULT_REC_BATCH_NUM = 4
+DEFAULT_MAX_INTRA_THREADS = 4
 
 
-def _env_get_ci(environ: Mapping[str, str], key: str) -> str | None:
-    if key in environ:
-        return environ[key]
-    low = key.lower()
-    for env_key, value in environ.items():
-        if env_key.lower() == low:
-            return value
-    return None
+@dataclass(frozen=True)
+class RapidOcrWord:
+    """单个词级框（原图像素坐标）。"""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    text: str
+    score: float
 
 
-def default_ocr_languages() -> list[tuple[str, str]]:
-    """默认识别语言逐项（语言包代码, 能力项标签），顺序同 DEFAULT_OCR_LANG。"""
-    return [(code, OCR_LANG_LABELS[code]) for code in DEFAULT_OCR_LANG.split("+")]
+@dataclass(frozen=True)
+class RapidOcrLine:
+    """RapidOCR 检出的单条文本行（原图像素坐标 + 可选词级框列表）。"""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    text: str
+    score: float
+    words: tuple[RapidOcrWord, ...] = ()
 
 
-def clear_language_cache() -> None:
-    """清空已缓存的 Tesseract 语言包列表（供测试或环境更新后重探测）。"""
-    global _cached_languages
-    with _lang_cache_lock:
-        _cached_languages = None
-
-
-def resolve_tesseract(
-    tesseract_cmd: str | None = None,
-    *,
-    program_root: Path | None = None,
-    which: Callable[[str], str | None] = shutil.which,
-    os_name: OsName | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[str, Path | None]:
-    """单源解析 Tesseract 可执行文件路径与可选内置 tessdata 目录。
-
-    顺序：显式入参 → 内置 PROGRAM_ROOT/tesseract/tesseract(.exe)（配同级 tessdata/）
-    → which("tesseract") → Windows 标准目录（Program Files / Program Files (x86) 下 Tesseract-OCR）→ "tesseract"。
-    """
-    if isinstance(tesseract_cmd, str) and tesseract_cmd.strip():
-        return tesseract_cmd.strip(), None
-    resolved_os = os_name or detect_os()
-    base = PROGRAM_ROOT if program_root is None else Path(program_root)
-    exe_name = "tesseract.exe" if resolved_os == "windows" else "tesseract"
-    bundled = base / "tesseract" / exe_name
-    if bundled.is_file():
-        tessdata = bundled.parent / "tessdata"
-        return str(bundled), tessdata if tessdata.is_dir() else None
-    found = which("tesseract")
-    if found:
-        return found, None
-    if resolved_os == "windows":
-        env = os.environ if environ is None else environ
-        for key in ("ProgramFiles", "ProgramFiles(x86)"):
-            root_val = (_env_get_ci(env, key) or "").strip()
-            if not root_val:
-                continue
-            candidate = Path(root_val) / "Tesseract-OCR" / "tesseract.exe"
-            if candidate.is_file():
-                tessdata = candidate.parent / "tessdata"
-                return str(candidate), tessdata if tessdata.is_dir() else None
-    return "tesseract", None
-
-
-def _run_tesseract(
-    args: Sequence[str],
-    *,
-    timeout: float,
-    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-    cwd: str | None = None,
-    tesseract_cmd: str | None = None,
-    program_root: Path | None = None,
-    which: Callable[[str], str | None] = shutil.which,
-    os_name: OsName | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    """唯一的 Tesseract 启动口：Windows 下 CREATE_NO_WINDOW 不建控制台；内置 tessdata 只经子进程 env 的
-    TESSDATA_PREFIX 传递（不改本进程环境，绝不拼 `--tessdata-dir`）。
-
-    启动时找不到程序 → LogicError(ocr_failed)；超时与退出码由调用方按各自语义解释。
-    """
-    cmd, tessdata_dir = resolve_tesseract(
-        tesseract_cmd,
-        program_root=program_root,
-        which=which,
-        os_name=os_name,
-        environ=environ,
-    )
-    run_kwargs = windows_subprocess_kwargs(encoding="utf-8", errors="replace")
-    if tessdata_dir is not None:
-        sub_env = dict(os.environ if environ is None else environ)
-        sub_env["TESSDATA_PREFIX"] = str(tessdata_dir)
-        run_kwargs["env"] = sub_env
+def resolve_bundled_model_dir(*, model_dir: Path | None = None) -> Path:
+    """解析 RapidOCR 内置模型目录；显式入参优先，否则取已安装 `rapidocr` 包内的 `models/` 目录。"""
+    if model_dir is not None:
+        return Path(model_dir).resolve()
     try:
-        return run(
-            [cmd, *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            **run_kwargs,
-        )
-    except FileNotFoundError as exc:
-        raise LogicError(
-            ErrorCode.ocr_failed,
-            f"未找到 Tesseract OCR 程序（{cmd}）：请重新安装应用或安装 Tesseract 5 并确保其位于 PATH 中",
-        ) from exc
+        import rapidocr
+    except ImportError as exc:
+        raise LogicError(ErrorCode.ocr_failed, f"缺少 RapidOCR 依赖: {exc}") from exc
+    return (Path(rapidocr.__file__).resolve().parent / "models").resolve()
 
 
-def list_tesseract_languages(
-    *,
-    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-    tesseract_cmd: str | None = None,
-    program_root: Path | None = None,
-    which: Callable[[str], str | None] = shutil.which,
-    os_name: OsName | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> list[str]:
-    """经唯一启动口执行 `tesseract --list-langs` 并解析语言代码列表。"""
-    try:
-        proc = _run_tesseract(
-            ["--list-langs"],
-            timeout=10,
-            run=run,
-            tesseract_cmd=tesseract_cmd,
-            program_root=program_root,
-            which=which,
-            os_name=os_name,
-            environ=environ,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise LogicError(ErrorCode.ocr_failed, f"无法查询 Tesseract 语言包: {exc}") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise LogicError(
-            ErrorCode.ocr_failed,
-            f"无法查询 Tesseract 语言包（退出码 {proc.returncode}）: {detail}",
-        )
-    raw = proc.stdout if (proc.stdout or "").strip() else (proc.stderr or "")
-    lines = [line.strip() for line in raw.splitlines() if line.strip()]
-    if lines and (":" in lines[0] or lines[0].lower().startswith("list of available languages")):
-        lines = lines[1:]
-    langs: list[str] = []
-    for line in lines:
-        if _LANG_CODE_RE.match(line) and line not in langs:
-            langs.append(line)
-    return langs
-
-
-def get_cached_languages() -> list[str]:
-    """线程安全地查询并缓存系统已安装的 Tesseract 语言包。"""
-    global _cached_languages
-    with _lang_cache_lock:
-        if _cached_languages is not None:
-            return list(_cached_languages)
-        langs = tuple(list_tesseract_languages())
-        _cached_languages = langs
-        return list(langs)
-
-
-def _missing_language(message: str) -> bool:
-    lower = message.lower()
-    return (
-        "failed loading language" in lower
-        or "error opening data file" in lower
-        or ("tessdata" in lower and "not find" in lower)
-        or "please make sure the tessdata" in lower
-    )
-
-
-def raise_ocr_error(exc: Exception) -> NoReturn:
-    """识别执行器已把超时、缺程序、缺语言包与非零退出映射成 LogicError（原样透传）；其余意外异常一律 ocr_failed。"""
-    if isinstance(exc, LogicError):
-        raise exc
-    raise LogicError(ErrorCode.ocr_failed, f"OCR 失败: {exc}") from exc
-
-
-def ensure_ocr_languages(
-    lang: str,
-    languages_fn: Callable[[], list[str]] | None = None,
-) -> None:
-    if not lang or not lang.strip():
-        raise LogicError(ErrorCode.invalid_request, "OCR 语言参数不能为空")
-    provider = languages_fn or get_cached_languages
-    requested = [part for part in lang.split("+") if part and part != "osd"]
-    available = set(provider())
-    missing = [name for name in requested if name not in available]
+def resolve_model_paths(*, model_dir: Path | None = None) -> tuple[Path, Path]:
+    """校验并返回 `(det_model_path, rec_model_path)`；任一缺失即显式抛 `LogicError(ocr_failed)`，绝不联网下载。"""
+    base = resolve_bundled_model_dir(model_dir=model_dir)
+    det_path = base / DET_MODEL_FILENAME
+    rec_path = base / REC_MODEL_FILENAME
+    missing = [name for name, path in ((DET_MODEL_FILENAME, det_path), (REC_MODEL_FILENAME, rec_path)) if not path.is_file()]
     if missing:
         raise LogicError(
-            ErrorCode.ocr_language_missing,
-            "缺少 Tesseract 语言包: " + ", ".join(missing) + "。本层不会自动安装（含日文包）。",
-            details={"missing": missing, "available": sorted(available)},
+            ErrorCode.ocr_failed,
+            f"RapidOCR 内置模型文件缺失（目录 {base}）：{', '.join(missing)}",
+            details={"model_dir": str(base), "missing": missing},
         )
+    return det_path, rec_path
 
 
-def _parse_tsv(tsv: str) -> dict[str, list[Any]]:
-    """按 Tesseract TSV 表头分列；除末列 text 外各列取 int(float())（conf 截成整数，保持既有识别结果与阈值判断不变）。
-
-    只按 "\\n" 分行、只丢末尾换行留下的那个空行；行尾制表符表示该行 text 为空（非词级行），不得 strip。
-    """
-    lines = tsv.split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    if not lines:
-        raise LogicError(ErrorCode.ocr_failed, "Tesseract TSV 输出为空（缺表头）")
-    header = lines[0].split("\t")
-    columns: dict[str, list[Any]] = {name: [] for name in header}
-    for line_no, line in enumerate(lines[1:], start=2):
-        cells = line.split("\t")
-        if len(cells) != len(header):
-            raise LogicError(
-                ErrorCode.ocr_failed,
-                f"Tesseract TSV 第 {line_no} 行有 {len(cells)} 列，表头有 {len(header)} 列: {line!r}",
-            )
-        for name, cell in zip(header[:-1], cells[:-1]):
-            columns[name].append(int(float(cell)))
-        columns[header[-1]].append(cells[-1])
-    return columns
+def _poly_to_xyxy(box: Any, *, max_w: int, max_h: int) -> tuple[int, int, int, int] | None:
+    try:
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not xs or not ys:
+        return None
+    x0 = max(0, min(max_w, round(min(xs))))
+    y0 = max(0, min(max_h, round(min(ys))))
+    x1 = max(0, min(max_w, round(max(xs))))
+    y1 = max(0, min(max_h, round(max(ys))))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
 
 
-def tesseract_image_to_data(
-    img: Image.Image,
+def _default_intra_threads() -> int:
+    cpus = os.cpu_count() or DEFAULT_MAX_INTRA_THREADS
+    return max(1, min(DEFAULT_MAX_INTRA_THREADS, cpus))
+
+
+def build_rapidocr_params(
+    det_path: Path,
+    rec_path: Path,
     *,
-    lang: str,
-    timeout: int,
-    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-) -> dict[str, list[Any]]:
-    """以隐藏子进程跑一次 Tesseract 词级识别，返回按 TSV 表头分列的 dict（供 `_ocr_layout` 还原词框）。
+    intra_threads: int | None = None,
+) -> dict[str, Any]:
+    """构造离线常驻 RapidOCR 唯一参数表（显式路径绕过联网下载）。"""
+    threads = _default_intra_threads() if intra_threads is None else max(1, int(intra_threads))
+    return {
+        "Global.use_cls": False,
+        "Global.max_side_len": DEFAULT_MAX_SIDE_LEN,
+        "Global.log_level": "warning",
+        "Det.model_path": str(det_path),
+        "Rec.model_path": str(rec_path),
+        "Det.limit_type": "max",
+        "Det.limit_side_len": DEFAULT_DET_LIMIT_SIDE_LEN,
+        "Det.unclip_ratio": DEFAULT_UNCLIP_RATIO,
+        "Rec.rec_batch_num": DEFAULT_REC_BATCH_NUM,
+        "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+    }
 
-    超时 → timeout；非零退出 → 缺语言包为 ocr_language_missing，其余 ocr_failed（均带退出码与 stderr）。
-    """
-    with tempfile.TemporaryDirectory(prefix="ovi-ocr-") as work:
-        img.save(Path(work) / _INPUT_NAME, format="PNG")
+
+def _parse_rapidocr_output(res: Any, *, width: int, height: int) -> list[RapidOcrLine]:
+    boxes = getattr(res, "boxes", None)
+    txts = getattr(res, "txts", None)
+    scores = getattr(res, "scores", None)
+    if boxes is None or txts is None:
+        return []
+    box_list = list(boxes)
+    txt_list = list(txts)
+    score_list = list(scores) if scores is not None else [1.0] * len(txt_list)
+    word_results = getattr(res, "word_results", None)
+    word_lines = list(word_results) if word_results is not None else [() for _ in txt_list]
+
+    parsed: list[RapidOcrLine] = []
+    for idx, (box, raw_txt, raw_score) in enumerate(zip(box_list, txt_list, score_list)):
+        text = str(raw_txt or "").strip()
+        if not text:
+            continue
+        rect = _poly_to_xyxy(box, max_w=width, max_h=height)
+        if rect is None:
+            continue
         try:
-            proc = _run_tesseract(
-                [_INPUT_NAME, _OUTPUT_BASE, "-l", lang, "-c", "tessedit_create_tsv=1"],
-                timeout=timeout,
-                run=run,
-                cwd=work,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise LogicError(ErrorCode.timeout, f"OCR 识别超时（超过 {timeout} 秒）") from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or "").strip()
-            if _missing_language(detail):
-                raise LogicError(
-                    ErrorCode.ocr_language_missing,
-                    f"Tesseract 语言包不可用（退出码 {proc.returncode}）: {detail}",
-                )
-            raise LogicError(ErrorCode.ocr_failed, f"OCR 失败（退出码 {proc.returncode}）: {detail}")
-        tsv = (Path(work) / f"{_OUTPUT_BASE}.tsv").read_bytes().decode("utf-8")
-    return _parse_tsv(tsv)
+            score = float(raw_score)
+        except (TypeError, ValueError):
+            score = 0.0
+        words: list[RapidOcrWord] = []
+        raw_words = word_lines[idx] if idx < len(word_lines) else ()
+        for item in raw_words or ():
+            try:
+                w_txt, w_score, w_box = item
+            except (TypeError, ValueError):
+                continue
+            word_str = str(w_txt or "").strip()
+            if not word_str:
+                continue
+            w_rect = _poly_to_xyxy(w_box, max_w=width, max_h=height)
+            if w_rect is None:
+                continue
+            try:
+                wf_score = float(w_score)
+            except (TypeError, ValueError):
+                wf_score = score
+            words.append(RapidOcrWord(*w_rect, text=word_str, score=wf_score))
+        parsed.append(RapidOcrLine(*rect, text=text, score=score, words=tuple(words)))
+    return parsed
+
+
+class RapidOcrEngine:
+    """进程内常驻、线程安全的 RapidOCR ONNX 引擎包装器（懒加载）。"""
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path | None = None,
+        intra_threads: int | None = None,
+        engine_factory: Any = None,
+    ) -> None:
+        self._model_dir = model_dir
+        self._intra_threads = intra_threads
+        self._engine_factory = engine_factory
+        self._lock = threading.Lock()
+        self._engine: Any = None
+
+    def _ensure_loaded_locked(self) -> Any:
+        if self._engine is not None:
+            return self._engine
+        det_path, rec_path = resolve_model_paths(model_dir=self._model_dir)
+        params = build_rapidocr_params(det_path, rec_path, intra_threads=self._intra_threads)
+        factory = self._engine_factory
+        if factory is None:
+            try:
+                from rapidocr import RapidOCR
+            except ImportError as exc:
+                raise LogicError(ErrorCode.ocr_failed, f"缺少 RapidOCR 依赖: {exc}") from exc
+            factory = RapidOCR
+        try:
+            self._engine = factory(params=params)
+        except LogicError:
+            raise
+        except Exception as exc:
+            raise LogicError(ErrorCode.ocr_failed, f"RapidOCR 初始化失败: {exc}") from exc
+        return self._engine
+
+    def recognize_rgb(self, rgb_arr: np.ndarray) -> list[RapidOcrLine]:
+        """对 H×W×3 uint8 RGB 数组执行线程安全 OCR 推理并返回原图坐标文本行。"""
+        if not isinstance(rgb_arr, np.ndarray) or rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3:
+            raise LogicError(ErrorCode.invalid_request, "OCR 输入必须是 H×W×3 RGB 图像数组")
+        height, width = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+        if width <= 0 or height <= 0:
+            raise LogicError(ErrorCode.invalid_request, f"OCR 图像尺寸非法: {width}x{height}")
+        bgr = np.ascontiguousarray(rgb_arr[:, :, ::-1], dtype=np.uint8)
+        with self._lock:
+            engine = self._ensure_loaded_locked()
+            try:
+                res = engine(bgr, return_word_box=True)
+            except LogicError:
+                raise
+            except Exception as exc:
+                raise LogicError(ErrorCode.ocr_failed, f"RapidOCR 推理失败: {exc}") from exc
+        return _parse_rapidocr_output(res, width=width, height=height)
+
+
+_singleton_lock = threading.Lock()
+_singleton_engine: RapidOcrEngine | None = None
+
+
+def get_ocr_engine() -> RapidOcrEngine:
+    """返回进程内唯一常驻 `RapidOcrEngine` 单例。"""
+    global _singleton_engine
+    with _singleton_lock:
+        if _singleton_engine is None:
+            _singleton_engine = RapidOcrEngine()
+        return _singleton_engine
+
+
+def reset_ocr_engine() -> None:
+    """清空常驻单例（供测试隔离重置）。"""
+    global _singleton_engine
+    with _singleton_lock:
+        _singleton_engine = None
+
+
+def recognize_image(
+    rgb_arr: np.ndarray,
+    *,
+    engine: RapidOcrEngine | None = None,
+) -> list[RapidOcrLine]:
+    """使用指定或默认常驻 RapidOCR 引擎识别 RGB 图像数组。"""
+    target = get_ocr_engine() if engine is None else engine
+    return target.recognize_rgb(rgb_arr)
+
+
+def probe_ocr_engine(*, model_dir: Path | None = None) -> SetupCapability:
+    """只读检查 RapidOCR + ONNX Runtime 与内置 PP-OCRv6 模型文件就绪态（不加载会话、不联网）。"""
+    label = "本地 OCR 引擎 (RapidOCR)"
+    try:
+        import onnxruntime  # noqa: F401
+        det_path, rec_path = resolve_model_paths(model_dir=model_dir)
+    except LogicError as exc:
+        return SetupCapability(id="ocr_engine", label=label, available=False, required=True, detail=exc.message)
+    except ImportError as exc:
+        return SetupCapability(
+            id="ocr_engine",
+            label=label,
+            available=False,
+            required=True,
+            detail=f"缺少 ONNX Runtime 依赖: {exc}",
+        )
+    return SetupCapability(
+        id="ocr_engine",
+        label=label,
+        available=True,
+        required=True,
+        detail=f"内置模型就绪（{det_path.name} / {rec_path.name}）",
+    )
 
 
 __all__ = [
-    "DEFAULT_OCR_LANG",
-    "DEFAULT_OCR_LANGS",
-    "OCR_LANG_LABELS",
-    "OCR_TIMEOUT_S",
-    "clear_language_cache",
-    "default_ocr_languages",
-    "ensure_ocr_languages",
-    "get_cached_languages",
-    "list_tesseract_languages",
-    "raise_ocr_error",
-    "resolve_tesseract",
-    "tesseract_image_to_data",
+    "DEFAULT_DET_LIMIT_SIDE_LEN",
+    "DEFAULT_MAX_INTRA_THREADS",
+    "DEFAULT_MAX_SIDE_LEN",
+    "DEFAULT_REC_BATCH_NUM",
+    "DEFAULT_UNCLIP_RATIO",
+    "DET_MODEL_FILENAME",
+    "REC_MODEL_FILENAME",
+    "RapidOcrEngine",
+    "RapidOcrLine",
+    "RapidOcrWord",
+    "build_rapidocr_params",
+    "get_ocr_engine",
+    "probe_ocr_engine",
+    "recognize_image",
+    "reset_ocr_engine",
+    "resolve_bundled_model_dir",
+    "resolve_model_paths",
 ]

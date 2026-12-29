@@ -1,240 +1,248 @@
-"""OCR 原位排版提取、顺序质量早停识别与局部环形背景色采样（逻辑层原子能力）。
+"""OCR 原位排版提取、墨迹紧框收敛、0 命中自动对比度兜底与局部环形背景色采样（逻辑层）。
 
-基于 Tesseract `image_to_data` 提取词级框，扣减预处理留白、除以放大倍数还原原图坐标，
-过滤低置信度噪点，同行水平大间距分列成可见行；行分块与软/硬换行交给 `_ocr_segment`，
-块的文字与全文由 `_ocr_text` 派生；支持单次草稿试识别与 1~3 条启用预设的顺序质量早停 +
-全未达标补跑原图择优；并仅对最终胜出结果采样原图 `orig_rgb` 外围 2~5px 环形底色。
+基于常驻 RapidOCR（`_ocr.recognize_image`）提取文本行与词级框，经 `tighten_ink_box` 在平坦背景上
+将 DBNet 行高框收敛至精确像素墨迹框（匹配 `_ui_desktop/inplace_layout.py` 原字号换算口径）；
+首轮 0 命中时自动对副本做一次零配置 `ImageOps.autocontrast` 兜底（原图 `orig_rgb` 不变用于采色与紧框）；
+行分块与软/硬换行交给 `_ocr_segment`，块文本与全文由 `_ocr_text` 派生。
 """
 from __future__ import annotations
 
-import time
+import io
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
+from PIL import Image, ImageOps
 
-from _contracts import (
-    OCR_PREPROCESS_MAX_ENABLED,
-    ErrorCode,
-    LogicError,
-    OcrAttemptSummary,
-    OcrPreprocessParams,
-    OcrPreprocessPreset,
-    OcrRunMeta,
-    OcrRunMode,
-    OcrTextBlock,
-    OcrTextLine,
-)
-from _ocr import (
-    DEFAULT_OCR_LANG,
-    OCR_TIMEOUT_S,
-    ensure_ocr_languages,
-    raise_ocr_error,
-    tesseract_image_to_data,
-)
-from _ocr_preprocess import (
-    OCR_BORDER_PX,
-    OcrQualityScore,
-    PreparedOcrBase,
-    QualityWord,
-    build_ocr_input_image,
-    evaluate_ocr_quality,
-    prepare_ocr_base,
-)
+from _contracts import ErrorCode, LogicError, OcrTextBlock, OcrTextLine
+from _ocr import RapidOcrLine, recognize_image
 from _ocr_segment import LineSpan, segment_lines
 from _ocr_text import block_display_text, clean_cjk_spaces, is_cjk_or_fullwidth, join_block_texts
 
-MIN_WORD_CONF = 20.0
-MIN_NOISE_SYMBOL_CONF = 38.0
+OCR_MAX_IMAGE_PIXELS = 40_000_000
+MIN_LINE_SCORE = 0.20
+MIN_NOISE_SYMBOL_SCORE = 0.45
+
 RING_INNER_PX = 2
 RING_OUTER_PX = 5
 DARK_FG_COLOR = "#0f172a"
 LIGHT_FG_COLOR = "#f8fafc"
 LUMA_THRESHOLD = 140.0
-# 含中日韩字的行里，Tesseract 对部分词与标点（含被认成半角的逗号）给出约 1.5 倍高的异常词框（实测 16px 字：
-# 正常 16px、异常 24–25.5px，上下各超出 2–7px）；这类行的行框纵向范围只取不超过中日韩词高中位数这一倍数的词。
-# 纯拉丁文行不过滤：有无上伸/下伸字母的词高本来就差约 1.3 倍
-CJK_BOX_HEIGHT_MAX_RATIO = 1.25
 
-_ORIGINAL_LABEL = "默认原图"
-_DRAFT_LABEL = "当前调参草稿"
+_LIGHT_CANVAS_RGB = (255, 255, 255)
+_DARK_CANVAS_RGB = (17, 24, 39)
+_INK_RING_PAD_PX = 4
+_INK_RING_MAX_MAD = 18.0
+_INK_MIN_PEAK_DIFF = 8
+_INK_MIN_KEEP_RATIO = 0.25
+
+OcrRecognizeFn = Callable[[np.ndarray], Sequence[RapidOcrLine]]
 
 
 @dataclass(frozen=True)
 class OcrLayoutResult:
-    """原位排版 OCR 完整结果（含坐标分块与执行链路元数据）。"""
+    """原位排版 OCR 完整结果（含原图尺寸、全文与分块）。"""
 
     image_width: int
     image_height: int
     ocr_text: str
     blocks: list[OcrTextBlock]
-    meta: OcrRunMeta
 
 
-@dataclass(frozen=True)
-class OcrTextResult:
-    """纯文本 OCR 完整结果（复用顺序早停与质量评分引擎，跳过原位采色）。"""
-
-    text: str
-    meta: OcrRunMeta
-
-
-@dataclass(frozen=True)
-class _AttemptOutcome:
-    preset_id: str | None
-    label: str
-    rank: int | None
-    block_lines: list[list[OcrTextLine]]
-    ocr_text: str
-    quality: OcrQualityScore
-
-    @property
-    def has_text(self) -> bool:
-        return bool(self.block_lines) and bool(self.ocr_text)
-
-    @property
-    def selection_key(self) -> tuple[float, int, float]:
-        return (self.quality.score, self.quality.valid_chars, self.quality.weighted_conf)
+def _perceptual_luma_rgb(rgb: np.ndarray) -> float:
+    return float(
+        0.299 * float(np.mean(rgb[:, 0]))
+        + 0.587 * float(np.mean(rgb[:, 1]))
+        + 0.114 * float(np.mean(rgb[:, 2]))
+    )
 
 
-@dataclass(frozen=True)
-class _WordBox:
-    page_num: int
-    block_num: int
-    par_num: int
-    line_num: int
-    x0: int
-    y0: int
-    x1: int
-    y1: int
-    conf: float
-    text: str
+def decode_ocr_rgb(image_bytes: bytes) -> Image.Image:
+    """解码图像字节为不透明 RGB 图像（透明图按前景色亮度自动垫浅/深底）；非法或超限抛 invalid_request。"""
+    if not image_bytes:
+        raise LogicError(ErrorCode.invalid_request, "OCR 图像不能为空")
+    try:
+        raw_img = Image.open(io.BytesIO(image_bytes))
+    except (Image.DecompressionBombError, Image.UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise LogicError(ErrorCode.invalid_request, f"无效的图像数据: {exc}") from exc
 
-    @property
-    def height(self) -> int:
-        return max(1, self.y1 - self.y0)
+    width, height = raw_img.size
+    if width <= 0 or height <= 0:
+        raise LogicError(ErrorCode.invalid_request, f"图像尺寸非法: {width}x{height}")
+    if width * height > OCR_MAX_IMAGE_PIXELS:
+        raise LogicError(
+            ErrorCode.invalid_request,
+            f"图像像素尺寸超过上限（{width}x{height} > {OCR_MAX_IMAGE_PIXELS}）",
+        )
+    try:
+        raw_img.load()
+    except (Image.DecompressionBombError, Image.UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise LogicError(ErrorCode.invalid_request, f"图像解码失败: {exc}") from exc
+
+    has_alpha = raw_img.mode in ("RGBA", "LA") or (
+        raw_img.mode == "P" and "transparency" in raw_img.info
+    )
+    if has_alpha or raw_img.mode == "P":
+        rgba = raw_img.convert("RGBA")
+        arr = np.asarray(rgba, dtype=np.uint8)
+        alpha = arr[:, :, 3]
+        if np.any(alpha < 255):
+            fg_mask = alpha > 24
+            if np.any(fg_mask):
+                fg_luma = _perceptual_luma_rgb(arr[:, :, :3][fg_mask])
+                bg_fill = _DARK_CANVAS_RGB if fg_luma >= LUMA_THRESHOLD else _LIGHT_CANVAS_RGB
+            else:
+                bg_fill = _LIGHT_CANVAS_RGB
+            canvas = Image.new("RGBA", rgba.size, (*bg_fill, 255))
+            return Image.alpha_composite(canvas, rgba).convert("RGB")
+        return rgba.convert("RGB")
+    return raw_img.convert("RGB")
 
 
-def _is_single_symbol_noise(word: str) -> bool:
-    if len(word) != 1:
+def _is_single_symbol_noise(text: str) -> bool:
+    if len(text) != 1:
         return False
-    ch = word[0]
+    ch = text[0]
     return not (ch.isalnum() or is_cjk_or_fullwidth(ch))
 
 
-def _parse_words(
-    data: dict[str, list[Any]],
+def _compute_line_ink_mask(
+    rgb_arr: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
     *,
-    orig_w: int,
-    orig_h: int,
-    border_px: int,
-    scale: int,
-) -> list[_WordBox]:
-    texts = data.get("text") or []
-    n = len(texts)
-    if n == 0:
-        return []
-    confs = data.get("conf") or [-1] * n
-    lefts = data.get("left") or [0] * n
-    tops = data.get("top") or [0] * n
-    widths = data.get("width") or [0] * n
-    heights = data.get("height") or [0] * n
-    pages = data.get("page_num") or [1] * n
-    blocks = data.get("block_num") or [1] * n
-    pars = data.get("par_num") or [1] * n
-    lines = data.get("line_num") or [1] * n
-    levels = data.get("level")
+    expand_x: int = 2,
+    expand_y: int = 1,
+) -> tuple[int, int, np.ndarray] | None:
+    """计算平坦背景文字行局部区域 `(sx0, sy0, ink_bool_mask)`；复杂纹理或低对比返回 None。"""
+    img_h, img_w = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+    x0 = max(0, min(img_w, int(x0)))
+    y0 = max(0, min(img_h, int(y0)))
+    x1 = max(0, min(img_w, int(x1)))
+    y1 = max(0, min(img_h, int(y1)))
+    if x1 <= x0 or y1 <= y0:
+        return None
 
-    words: list[_WordBox] = []
-    for i in range(n):
-        if levels is not None and i < len(levels):
-            try:
-                if int(levels[i]) != 5:
-                    continue
-            except (TypeError, ValueError):
-                pass
-        raw_word = str(texts[i] or "").strip()
-        if not raw_word:
+    ox0 = max(0, x0 - _INK_RING_PAD_PX)
+    oy0 = max(0, y0 - _INK_RING_PAD_PX)
+    ox1 = min(img_w, x1 + _INK_RING_PAD_PX)
+    oy1 = min(img_h, y1 + _INK_RING_PAD_PX)
+    outer = rgb_arr[oy0:oy1, ox0:ox1]
+    mask = np.ones((oy1 - oy0, ox1 - ox0), dtype=bool)
+    ix0 = max(0, x0 - 1) - ox0
+    iy0 = max(0, y0 - 1) - oy0
+    ix1 = min(img_w, x1 + 1) - ox0
+    iy1 = min(img_h, y1 + 1) - oy0
+    mask[iy0:iy1, ix0:ix1] = False
+    ring = outer[mask]
+    if ring.shape[0] == 0:
+        return None
+
+    bg = np.median(ring, axis=0).astype(np.int16)
+    mad = float(np.median(np.abs(ring.astype(np.int16) - bg), axis=0).max())
+    if mad > _INK_RING_MAX_MAD:
+        return None
+
+    sx0 = max(0, x0 - expand_x)
+    sy0 = max(0, y0 - expand_y)
+    sx1 = min(img_w, x1 + expand_x)
+    sy1 = min(img_h, y1 + expand_y)
+    patch = rgb_arr[sy0:sy1, sx0:sx1].astype(np.int16)
+    diff = np.max(np.abs(patch - bg), axis=2)
+    peak = int(diff.max())
+    if peak < _INK_MIN_PEAK_DIFF:
+        return None
+    thr = max(6, int(round(peak * 0.12)))
+    return sx0, sy0, diff >= thr
+
+
+def tighten_ink_box(
+    rgb_arr: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    *,
+    expand_x: int = 2,
+    expand_y: int = 1,
+) -> tuple[int, int, int, int]:
+    """在平坦背景上将检测框收敛到像素墨迹紧框；复杂纹理或低对比图自动回退原框。"""
+    img_h, img_w = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+    x0 = max(0, min(img_w, int(x0)))
+    y0 = max(0, min(img_h, int(y0)))
+    x1 = max(0, min(img_w, int(x1)))
+    y1 = max(0, min(img_h, int(y1)))
+    if x1 <= x0 or y1 <= y0:
+        return x0, y0, x1, y1
+
+    computed = _compute_line_ink_mask(rgb_arr, x0, y0, x1, y1, expand_x=expand_x, expand_y=expand_y)
+    if computed is None:
+        return x0, y0, x1, y1
+    sx0, sy0, ink_mask = computed
+    ys, xs = np.nonzero(ink_mask)
+    if xs.size == 0:
+        return x0, y0, x1, y1
+    nx0 = sx0 + int(xs.min())
+    ny0 = sy0 + int(ys.min())
+    nx1 = sx0 + int(xs.max()) + 1
+    ny1 = sy0 + int(ys.max()) + 1
+    orig_w, orig_h = x1 - x0, y1 - y0
+    if (nx1 - nx0) < orig_w * _INK_MIN_KEEP_RATIO or (ny1 - ny0) < orig_h * _INK_MIN_KEEP_RATIO:
+        return x0, y0, x1, y1
+    return nx0, ny0, nx1, ny1
+
+
+def _lines_to_spans(lines: Sequence[RapidOcrLine], rgb_arr: np.ndarray) -> list[LineSpan]:
+    spans: list[LineSpan] = []
+    for line in lines:
+        cleaned = clean_cjk_spaces(line.text)
+        if not cleaned:
             continue
-        try:
-            conf = float(confs[i])
-        except (TypeError, ValueError):
-            conf = -1.0
-        if conf < MIN_WORD_CONF:
+        if line.score < MIN_LINE_SCORE:
             continue
-        if _is_single_symbol_noise(raw_word) and conf < MIN_NOISE_SYMBOL_CONF:
+        if _is_single_symbol_noise(cleaned) and line.score < MIN_NOISE_SYMBOL_SCORE:
             continue
-        try:
-            left, top = int(lefts[i]) - border_px, int(tops[i]) - border_px
-            raw_x0, raw_y0 = round(left / scale), round(top / scale)
-            raw_x1, raw_y1 = round((left + int(widths[i])) / scale), round((top + int(heights[i])) / scale)
-        except (TypeError, ValueError):
-            continue
-        x0 = max(0, min(orig_w, raw_x0))
-        y0 = max(0, min(orig_h, raw_y0))
-        x1 = max(0, min(orig_w, raw_x1))
-        y1 = max(0, min(orig_h, raw_y1))
+
+        # 单次计算行墨迹掩码，复用给整行框与行内词水平紧框（避免全屏繁/中文数千字重复算外环中位数）
+        computed = _compute_line_ink_mask(rgb_arr, line.x0, line.y0, line.x1, line.y1)
+        x0, y0, x1, y1 = line.x0, line.y0, line.x1, line.y1
+        ink_mask: np.ndarray | None = None
+        sx0 = sy0 = 0
+        if computed is not None:
+            sx0, sy0, ink_mask = computed
+            ys, xs = np.nonzero(ink_mask)
+            if xs.size > 0:
+                nx0, ny0 = sx0 + int(xs.min()), sy0 + int(ys.min())
+                nx1, ny1 = sx0 + int(xs.max()) + 1, sy0 + int(ys.max()) + 1
+                if (nx1 - nx0) >= (x1 - x0) * _INK_MIN_KEEP_RATIO and (ny1 - ny0) >= (y1 - y0) * _INK_MIN_KEEP_RATIO:
+                    x0, y0, x1, y1 = nx0, ny0, nx1, ny1
         if x1 <= x0 or y1 <= y0:
             continue
-        words.append(
-            _WordBox(
-                page_num=int(pages[i]) if i < len(pages) else 1,
-                block_num=int(blocks[i]) if i < len(blocks) else 1,
-                par_num=int(pars[i]) if i < len(pars) else 1,
-                line_num=int(lines[i]) if i < len(lines) else 1,
-                x0=x0,
-                y0=y0,
-                x1=x1,
-                y1=y1,
-                conf=conf,
-                text=raw_word,
-            )
-        )
-    return words
 
-
-def _vertical_extent(group: list[_WordBox]) -> tuple[int, int]:
-    cjk_heights = [w.height for w in group if any(is_cjk_or_fullwidth(ch) for ch in w.text)]
-    limit = CJK_BOX_HEIGHT_MAX_RATIO * float(np.median(cjk_heights)) if cjk_heights else float("inf")
-    core = [w for w in group if w.height <= limit]
-    return min(w.y0 for w in core), max(w.y1 for w in core)
-
-
-def _split_line_columns(words: list[_WordBox]) -> list[LineSpan]:
-    """将同一行内水平大间距的词拆分为独立列片段（每段一条可见行，带词框）。"""
-    by_line: dict[tuple[int, int, int, int], list[_WordBox]] = {}
-    for w in words:
-        key = (w.page_num, w.block_num, w.par_num, w.line_num)
-        by_line.setdefault(key, []).append(w)
-
-    spans: list[LineSpan] = []
-    for line_words in by_line.values():
-        ordered = sorted(line_words, key=lambda item: (item.x0, item.y0))
-        groups: list[list[_WordBox]] = [[ordered[0]]]
-        for w in ordered[1:]:
-            prev = groups[-1][-1]
-            gap = w.x0 - prev.x1
-            ref_h = max(prev.height, w.height, 8)
-            if gap > max(ref_h * 2.2, 28.0):
-                groups.append([w])
-            else:
-                groups[-1].append(w)
-        for grp in groups:
-            text = clean_cjk_spaces(" ".join(item.text for item in grp))
-            if not text:
+        words_list: list[tuple[int, int, str]] = []
+        mask_w = int(ink_mask.shape[1]) if ink_mask is not None else 0
+        for word in line.words:
+            w_text = clean_cjk_spaces(word.text)
+            if not w_text:
                 continue
-            y0, y1 = _vertical_extent(grp)
-            spans.append(
-                LineSpan(
-                    x0=min(item.x0 for item in grp),
-                    y0=y0,
-                    x1=max(item.x1 for item in grp),
-                    y1=y1,
-                    text=text,
-                    words=tuple((item.x0, item.x1, item.text) for item in grp),
-                )
-            )
+            wx0, wx1 = max(x0, min(x1, word.x0)), max(x0, min(x1, word.x1))
+            if ink_mask is not None and wx1 > wx0:
+                c0 = max(0, wx0 - 1 - sx0)
+                c1 = min(mask_w, wx1 + 1 - sx0)
+                if c1 > c0:
+                    col_any = np.flatnonzero(ink_mask[:, c0:c1].any(axis=0))
+                    if col_any.size > 0:
+                        tx0 = sx0 + c0 + int(col_any[0])
+                        tx1 = sx0 + c0 + int(col_any[-1]) + 1
+                        if (tx1 - tx0) >= (wx1 - wx0) * _INK_MIN_KEEP_RATIO:
+                            wx0, wx1 = max(x0, tx0), min(x1, tx1)
+            if wx1 > wx0:
+                words_list.append((wx0, wx1, w_text))
+        if not words_list:
+            words_list = [(x0, x1, cleaned)]
+        spans.append(LineSpan(x0=x0, y0=y0, x1=x1, y1=y1, text=cleaned, words=tuple(words_list)))
     return spans
 
 
@@ -264,7 +272,6 @@ def sample_ring_colors(
     ring = patch[mask]
 
     if ring.shape[0] == 0:
-        # 紧贴全图四边裁剪导致 2~5px 外环为空时，退取外圈 1px 边缘像素中位数
         top = patch[0:1, :, :].reshape(-1, 3)
         bottom = patch[-1:, :, :].reshape(-1, 3)
         left = patch[:, 0:1, :].reshape(-1, 3)
@@ -272,269 +279,12 @@ def sample_ring_colors(
         ring = np.concatenate([top, bottom, left, right], axis=0)
 
     med = np.median(ring, axis=0)
-    r = max(0, min(255, int(round(float(med[0])))))
-    g = max(0, min(255, int(round(float(med[1])))))
-    b = max(0, min(255, int(round(float(med[2])))))
-    bg_color = f"#{r:02x}{g:02x}{b:02x}"
+    r, g, b = int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2])))
+    r, g, b = max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    fg_color = LIGHT_FG_COLOR if luma < LUMA_THRESHOLD else DARK_FG_COLOR
-    return bg_color, fg_color
-
-
-def _confidence_int(quality: OcrQualityScore) -> int:
-    return max(0, min(100, int(round(quality.weighted_conf))))
-
-
-def _to_attempt_summary(outcome: _AttemptOutcome, *, accepted: bool) -> OcrAttemptSummary:
-    return OcrAttemptSummary(
-        preset_id=outcome.preset_id,
-        label=outcome.label,
-        rank=outcome.rank,
-        confidence=_confidence_int(outcome.quality),
-        score=outcome.quality.score,
-        valid_chars=outcome.quality.valid_chars,
-        accepted=accepted,
-    )
-
-
-def _run_attempt(
-    base: PreparedOcrBase,
-    *,
-    params: OcrPreprocessParams | None,
-    preset_id: str | None,
-    label: str,
-    rank: int | None,
-    lang: str,
-    runner: Callable[..., dict[str, list[Any]]],
-) -> _AttemptOutcome:
-    ocr_img, _otsu = build_ocr_input_image(base, params, border_px=OCR_BORDER_PX)
-    try:
-        raw_data = runner(ocr_img, lang=lang, timeout=OCR_TIMEOUT_S)
-    except Exception as exc:
-        raise_ocr_error(exc)
-
-    if not isinstance(raw_data, dict):
-        raise LogicError(ErrorCode.ocr_failed, "OCR image_to_data 返回结构非法")
-
-    orig_w, orig_h = base.orig_rgb.size
-    words = _parse_words(raw_data, orig_w=orig_w, orig_h=orig_h, border_px=OCR_BORDER_PX, scale=base.scale)
-    block_lines = segment_lines(_split_line_columns(words))
-    if not block_lines:
-        return _AttemptOutcome(
-            preset_id=preset_id,
-            label=label,
-            rank=rank,
-            block_lines=[],
-            ocr_text="",
-            quality=evaluate_ocr_quality((), ""),
-        )
-
-    ocr_text = join_block_texts([block_display_text(lines) for lines in block_lines])
-    quality = evaluate_ocr_quality([QualityWord(w.text, w.conf) for w in words], ocr_text)
-    return _AttemptOutcome(
-        preset_id=preset_id,
-        label=label,
-        rank=rank,
-        block_lines=block_lines,
-        ocr_text=ocr_text,
-        quality=quality,
-    )
-
-
-def extract_ocr_layout_with_meta(
-    image_bytes: bytes,
-    *,
-    lang: str = DEFAULT_OCR_LANG,
-    runner_data: Callable[..., dict[str, list[Any]]] | None = None,
-    languages_fn: Callable[[], list[str]] | None = None,
-    presets: Sequence[OcrPreprocessPreset] = (),
-    preprocess_params: OcrPreprocessParams | None = None,
-    clock: Callable[[], float] = time.monotonic,
-    _sample_colors: bool = True,
-) -> OcrLayoutResult:
-    """唯一顺序质量早停与排版提取引擎。
-
-    - 传入 `preprocess_params`：仅按该草稿参数执行 1 次试识别。
-    - 0 条启用预设：严格只执行 1 次默认原图识别（零额外开销）。
-    - 1~3 条启用预设：按顺位 1→N 预处理识别并评分，达标即早停；全未达标时补跑 1 次默认原图，
-      按 `(score, valid_chars, weighted_conf)` 择优（同分保先序），全空抛 `ocr_failed`。
-    - 硬错误（超时、缺语言包、Tesseract 缺失、非法图、启用超限）立即显式失败，不吞错继续。
-    """
-    if not image_bytes:
-        raise LogicError(ErrorCode.invalid_request, "OCR 图像不能为空")
-
-    enabled_presets = [preset for preset in presets if preset.enabled]
-    if len(enabled_presets) > OCR_PREPROCESS_MAX_ENABLED:
-        raise LogicError(
-            ErrorCode.invalid_request,
-            f"最多同时启用 {OCR_PREPROCESS_MAX_ENABLED} 个预处理预设，收到 {len(enabled_presets)} 个",
-        )
-
-    runner = tesseract_image_to_data if runner_data is None else runner_data
-    ensure_ocr_languages(lang, languages_fn)
-
-    started_at = clock()
-    base = prepare_ocr_base(image_bytes)
-
-    if preprocess_params is not None:
-        outcome = _run_attempt(
-            base,
-            params=preprocess_params,
-            preset_id=None,
-            label=_DRAFT_LABEL,
-            rank=None,
-            lang=lang,
-            runner=runner,
-        )
-        if not outcome.has_text:
-            raise LogicError(ErrorCode.ocr_failed, "没有识别到文字")
-        winner = outcome
-        attempts = [_to_attempt_summary(outcome, accepted=True)]
-        run_mode = OcrRunMode.draft_params
-        early_stopped = False
-        fallback_to_original = False
-    elif not enabled_presets:
-        outcome = _run_attempt(
-            base,
-            params=None,
-            preset_id=None,
-            label=_ORIGINAL_LABEL,
-            rank=None,
-            lang=lang,
-            runner=runner,
-        )
-        if not outcome.has_text:
-            raise LogicError(ErrorCode.ocr_failed, "没有识别到文字")
-        winner = outcome
-        attempts = [_to_attempt_summary(outcome, accepted=True)]
-        run_mode = OcrRunMode.original
-        early_stopped = False
-        fallback_to_original = False
-    else:
-        outcomes: list[_AttemptOutcome] = []
-        winner_idx: int | None = None
-        early_stopped = False
-        fallback_to_original = False
-
-        for rank, preset in enumerate(enabled_presets, start=1):
-            outcome = _run_attempt(
-                base,
-                params=preset,
-                preset_id=preset.id,
-                label=preset.name,
-                rank=rank,
-                lang=lang,
-                runner=runner,
-            )
-            outcomes.append(outcome)
-            if outcome.has_text and outcome.quality.passed:
-                winner_idx = len(outcomes) - 1
-                early_stopped = True
-                break
-
-        if winner_idx is None:
-            fallback_to_original = True
-            outcomes.append(
-                _run_attempt(
-                    base,
-                    params=None,
-                    preset_id=None,
-                    label=_ORIGINAL_LABEL,
-                    rank=None,
-                    lang=lang,
-                    runner=runner,
-                )
-            )
-            best_key: tuple[float, int, float] | None = None
-            for idx, item in enumerate(outcomes):
-                if not item.has_text:
-                    continue
-                key = item.selection_key
-                if best_key is None or key > best_key:
-                    best_key = key
-                    winner_idx = idx
-            if winner_idx is None:
-                raise LogicError(ErrorCode.ocr_failed, "没有识别到文字")
-
-        winner = outcomes[winner_idx]
-        attempts = [
-            _to_attempt_summary(item, accepted=(idx == winner_idx))
-            for idx, item in enumerate(outcomes)
-        ]
-        run_mode = OcrRunMode.preset_chain
-
-    elapsed_ms = max(0, int(round((clock() - started_at) * 1000.0)))
-    meta = OcrRunMeta(
-        run_mode=run_mode,
-        matched_preset_id=winner.preset_id,
-        matched_preset_name=winner.label,
-        matched_rank=winner.rank,
-        confidence=_confidence_int(winner.quality),
-        elapsed_ms=elapsed_ms,
-        early_stopped=early_stopped,
-        fallback_to_original=fallback_to_original,
-        attempts=attempts,
-    )
-
-    orig_w, orig_h = base.orig_rgb.size
-    if _sample_colors:
-        rgb_arr = np.asarray(base.orig_rgb, dtype=np.uint8)
-        blocks = [_block(lines, rgb_arr) for lines in winner.block_lines]
-    else:
-        blocks = []
-
-    return OcrLayoutResult(
-        image_width=orig_w,
-        image_height=orig_h,
-        ocr_text=winner.ocr_text,
-        blocks=blocks,
-        meta=meta,
-    )
-
-
-def extract_ocr_text_with_meta(
-    image_bytes: bytes,
-    *,
-    lang: str = DEFAULT_OCR_LANG,
-    runner_data: Callable[..., dict[str, list[Any]]] | None = None,
-    languages_fn: Callable[[], list[str]] | None = None,
-    presets: Sequence[OcrPreprocessPreset] = (),
-    preprocess_params: OcrPreprocessParams | None = None,
-    clock: Callable[[], float] = time.monotonic,
-) -> OcrTextResult:
-    """复走同一顺序早停引擎提取全文与元数据（跳过原位贴片采色）。"""
-    result = extract_ocr_layout_with_meta(
-        image_bytes,
-        lang=lang,
-        runner_data=runner_data,
-        languages_fn=languages_fn,
-        presets=presets,
-        preprocess_params=preprocess_params,
-        clock=clock,
-        _sample_colors=False,
-    )
-    return OcrTextResult(text=result.ocr_text, meta=result.meta)
-
-
-def extract_ocr_layout(
-    image_bytes: bytes,
-    *,
-    lang: str = DEFAULT_OCR_LANG,
-    runner_data: Callable[..., dict[str, list[Any]]] | None = None,
-    languages_fn: Callable[[], list[str]] | None = None,
-    presets: Sequence[OcrPreprocessPreset] = (),
-    preprocess_params: OcrPreprocessParams | None = None,
-) -> tuple[int, int, str, list[OcrTextBlock]]:
-    """提取原图宽高、全文 OCR 文本（块间空一行）及带行列表与局部背景/前景色的分块列表。"""
-    result = extract_ocr_layout_with_meta(
-        image_bytes,
-        lang=lang,
-        runner_data=runner_data,
-        languages_fn=languages_fn,
-        presets=presets,
-        preprocess_params=preprocess_params,
-    )
-    return result.image_width, result.image_height, result.ocr_text, result.blocks
+    bg_hex = f"#{r:02x}{g:02x}{b:02x}"
+    fg_hex = LIGHT_FG_COLOR if luma < LUMA_THRESHOLD else DARK_FG_COLOR
+    return bg_hex, fg_hex
 
 
 def _block(lines: list[OcrTextLine], rgb_arr: np.ndarray) -> OcrTextBlock:
@@ -544,20 +294,88 @@ def _block(lines: list[OcrTextLine], rgb_arr: np.ndarray) -> OcrTextBlock:
     y1 = max(line.bbox[1] + line.bbox[3] for line in lines)
     bbox = (x0, y0, x1 - x0, y1 - y0)
     bg_color, fg_color = sample_ring_colors(rgb_arr, bbox)
-    return OcrTextBlock(bbox=bbox, lines=lines, ocr_text=block_display_text(lines), bg_color=bg_color, fg_color=fg_color)
+    return OcrTextBlock(
+        bbox=bbox,
+        lines=lines,
+        ocr_text=block_display_text(lines),
+        bg_color=bg_color,
+        fg_color=fg_color,
+    )
+
+
+def extract_ocr_layout_result(
+    image_bytes: bytes,
+    *,
+    recognize_fn: OcrRecognizeFn | None = None,
+    _sample_colors: bool = True,
+) -> OcrLayoutResult:
+    """提取原图宽高、全文 OCR 文本（块间空一行）与带局部背景/前景色的分块列表。
+
+    首轮 0 命中时自动对副本做一次 `ImageOps.autocontrast` 兜底重试；采色与墨迹收敛始终基于原图 `orig_rgb`。
+    """
+    orig_rgb = decode_ocr_rgb(image_bytes)
+    orig_w, orig_h = orig_rgb.size
+    rgb_arr = np.asarray(orig_rgb, dtype=np.uint8)
+    runner = recognize_image if recognize_fn is None else recognize_fn
+
+    raw_lines = runner(rgb_arr)
+    spans = _lines_to_spans(raw_lines, rgb_arr)
+    if not spans:
+        enhanced = ImageOps.autocontrast(orig_rgb)
+        enhanced_arr = np.asarray(enhanced, dtype=np.uint8)
+        raw_lines = runner(enhanced_arr)
+        spans = _lines_to_spans(raw_lines, enhanced_arr)
+    if not spans:
+        raise LogicError(ErrorCode.ocr_failed, "没有识别到文字")
+
+    block_lines = segment_lines(spans)
+    ocr_text = join_block_texts([block_display_text(lines) for lines in block_lines])
+    if not ocr_text:
+        raise LogicError(ErrorCode.ocr_failed, "没有识别到文字")
+
+    blocks = [_block(lines, rgb_arr) for lines in block_lines] if _sample_colors else []
+    return OcrLayoutResult(
+        image_width=orig_w,
+        image_height=orig_h,
+        ocr_text=ocr_text,
+        blocks=blocks,
+    )
+
+
+def extract_ocr_layout(
+    image_bytes: bytes,
+    *,
+    recognize_fn: OcrRecognizeFn | None = None,
+) -> tuple[int, int, str, list[OcrTextBlock]]:
+    """兼容便捷解包入口：返回 `(image_width, image_height, ocr_text, blocks)`。"""
+    result = extract_ocr_layout_result(image_bytes, recognize_fn=recognize_fn)
+    return result.image_width, result.image_height, result.ocr_text, result.blocks
+
+
+def extract_ocr_text(
+    image_bytes: bytes,
+    *,
+    recognize_fn: OcrRecognizeFn | None = None,
+) -> str:
+    """纯文本 OCR 提取（复用同一 RapidOCR + 0 命中 autocontrast 兜底链路，跳过贴片采色）。"""
+    return extract_ocr_layout_result(image_bytes, recognize_fn=recognize_fn, _sample_colors=False).ocr_text
 
 
 __all__ = [
     "DARK_FG_COLOR",
     "LIGHT_FG_COLOR",
     "LUMA_THRESHOLD",
-    "MIN_WORD_CONF",
+    "MIN_LINE_SCORE",
+    "MIN_NOISE_SYMBOL_SCORE",
+    "OCR_MAX_IMAGE_PIXELS",
     "RING_INNER_PX",
     "RING_OUTER_PX",
     "OcrLayoutResult",
-    "OcrTextResult",
+    "OcrRecognizeFn",
+    "decode_ocr_rgb",
     "extract_ocr_layout",
-    "extract_ocr_layout_with_meta",
-    "extract_ocr_text_with_meta",
+    "extract_ocr_layout_result",
+    "extract_ocr_text",
     "sample_ring_colors",
+    "tighten_ink_box",
 ]

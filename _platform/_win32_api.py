@@ -439,3 +439,61 @@ def read_win32_modifier_mask(*, user32=None) -> int | None:
         if int(fn(vk)) & 0x8000:
             mask |= flag
     return mask
+
+
+WINDOWS_PERSONALIZE_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+WINDOWS_APPS_USE_LIGHT_THEME_VALUE = "AppsUseLightTheme"
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
+
+
+def read_windows_apps_use_light_theme(*, reg_api=None) -> bool | None:
+    """读取 Windows HKCU AppsUseLightTheme（True=浅色，False=深色，不可用或缺失返回 None）。"""
+    reg = reg_api
+    if reg is None:
+        if os.name != "nt":
+            return None
+        try:
+            import winreg as reg  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, WINDOWS_PERSONALIZE_REG_KEY) as key:
+            value, _reg_type = reg.QueryValueEx(key, WINDOWS_APPS_USE_LIGHT_THEME_VALUE)
+    except OSError:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    return None
+
+
+def apply_windows_titlebar_theme(hwnd: int, *, dark: bool, dwmapi=None) -> bool:
+    """设置 Windows 原生窗口暗色/浅色标题栏（DWMWA_USE_IMMERSIVE_DARK_MODE 20，失败回退 19）。"""
+    if not isinstance(hwnd, int) or isinstance(hwnd, bool) or hwnd <= 0:
+        return False
+    lib = dwmapi
+    if lib is None:
+        if os.name != "nt":
+            return False
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        lib = getattr(windll, "dwmapi", None)
+        if lib is None:
+            return False
+    fn = getattr(lib, "DwmSetWindowAttribute", None)
+    if fn is None:
+        return False
+    fn.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    fn.restype = ctypes.c_long
+    # Win32 BOOL 恒为 32 位有符号整数（ctypes.c_int32 保证在 LP64 Linux 测试宿主与 Windows 上 sizeof 均为 4 字节）
+    flag = ctypes.c_int32(1 if dark else 0)
+    size = ctypes.sizeof(flag)
+    for attr in (DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1):
+        hr = int(fn(wintypes.HWND(hwnd), wintypes.DWORD(attr), ctypes.byref(flag), wintypes.DWORD(size)))
+        if hr == 0:
+            return True
+    return False
+

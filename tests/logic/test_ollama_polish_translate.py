@@ -9,8 +9,6 @@ from _contracts import (
     DEFAULT_OLLAMA_BASE_URL as CONTRACT_OLLAMA_URL,
     ErrorCode,
     LogicError,
-    OcrTextBlock,
-    OcrTextLine,
     PolishRequest,
     TranslateDirectionMode,
     TranslateRequest,
@@ -23,13 +21,8 @@ from _translate import (
     _split_text_chunks,
     has_translatable_language,
     resolve_translation_direction,
-    translate_blocks,
     translate_text,
 )
-
-
-def _one_line_block(bbox, text: str, **colors) -> OcrTextBlock:
-    return OcrTextBlock(bbox=bbox, lines=[OcrTextLine(bbox=bbox, text=text)], ocr_text=text, **colors)
 
 
 def _chat_ok(content: str) -> httpx.Response:
@@ -408,145 +401,8 @@ def _chat_reply(content: str, done_reason: str = "stop") -> httpx.Response:
     )
 
 
-def _batch_items(request: httpx.Request) -> list[str]:
-    content = json.loads(request.content.decode("utf-8"))["messages"][1]["content"]
-    return json.loads(content.split("<source_text>\n", 1)[1].rsplit("\n</source_text>", 1)[0])
-
-
-CODE_LINES = [
-    OcrTextLine(bbox=(10, 10, 88, 16), text="def main():"),
-    OcrTextLine(bbox=(42, 30, 88, 16), text="run()  # go"),
-]
-PARAGRAPH_LINES = [
-    OcrTextLine(bbox=(10, 60, 320, 16), text="The installer downloads the model weights and"),
-    OcrTextLine(bbox=(10, 80, 200, 16), text="verifies every checksum.", soft_wrap=True),
-    OcrTextLine(bbox=(10, 100, 120, 16), text="Then it starts."),
-]
-
-
-def test_translate_blocks_hard_segments_as_items():
-    def forbid_http(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("没有块时不得调用 Ollama")
-
-    with OllamaClient(transport=httpx.MockTransport(forbid_http)) as no_call_client:
-        assert translate_blocks([], source_lang="en", target_lang="zh", client=no_call_client) == []
-
-    # 翻译项 = 硬行段：段落的软换行拼成一项，代码逐行一项；块译文按原缩进逐行拼回
-    requests: list[tuple[dict, list[str]]] = []
-
-    def reply(request: httpx.Request) -> httpx.Response:
-        requests.append((json.loads(request.content.decode("utf-8")), _batch_items(request)))
-        return _chat_reply(json.dumps(["def main():", "run()  # 开始", "安装程序下载模型权重并核对每个校验值。", "然后启动。"]))
-
-    blocks = [
-        OcrTextBlock(bbox=(10, 10, 96, 36), lines=CODE_LINES, ocr_text="def main():\n    run()  # go"),
-        OcrTextBlock(bbox=(10, 60, 320, 56), lines=PARAGRAPH_LINES, ocr_text="…"),
-    ]
-    with OllamaClient(transport=httpx.MockTransport(reply)) as client:
-        done = translate_blocks(blocks, source_lang="en", target_lang="zh", client=client)
-    assert len(requests) == 1
-    body, items = requests[0]
-    assert items == [
-        "def main():",
-        "run()  # go",
-        "The installer downloads the model weights and verifies every checksum.",
-        "Then it starts.",
-    ]
-    assert "源语言: 英文 (en)" in body["messages"][1]["content"]
-    assert "目标语言: 中文 (zh)" in body["messages"][1]["content"]
-    assert "严禁返回空字符串" in body["messages"][0]["content"]
-    schema = {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 4, "maxItems": 4}
-    assert body["format"] == schema  # 结构化输出：条数恰为本批项数，且解码期每项至少 1 字符
-    assert [b.translated_text for b in done] == [
-        "def main():\n    run()  # 开始",
-        "安装程序下载模型权重并核对每个校验值。\n然后启动。",
-    ]
-
-
-def test_translate_blocks_skips_non_language_segments_and_keeps_valid_empty_fail_loud():
+def test_has_translatable_language_detects_natural_language_vs_symbols():
     assert has_translatable_language("Hello") is True
     assert has_translatable_language("中文 123") is True
     for non_lang in ("---", "=== ===", "2026-11-21", "12.3%", "   ", "• · | ()"):
         assert has_translatable_language(non_lang) is False, non_lang
-
-    # 全图均无自然语言项时：0 次模型调用，原样保留
-    def forbid_http(_request: httpx.Request) -> httpx.Response:
-        raise AssertionError("纯符号/纯数字块不得调用 Ollama")
-
-    symbol_only = [
-        _one_line_block((10, 10, 80, 16), "---"),
-        _one_line_block((10, 30, 80, 16), "2026-11-21"),
-    ]
-    with OllamaClient(transport=httpx.MockTransport(forbid_http)) as no_call:
-        same = translate_blocks(symbol_only, source_lang="en", target_lang="zh", client=no_call)
-    assert [b.translated_text for b in same] == ["---", "2026-11-21"]
-
-    # 混合块：仅将含自然语言行段送 Ollama，纯符号/数字段原位保留
-    sent_items: list[list[str]] = []
-
-    def reply_mixed(request: httpx.Request) -> httpx.Response:
-        items = _batch_items(request)
-        sent_items.append(items)
-        return _chat_reply(json.dumps(["文件", "设置"]))
-
-    mixed_blocks = [
-        OcrTextBlock(
-            bbox=(10, 10, 100, 70),
-            lines=[
-                OcrTextLine(bbox=(10, 10, 60, 16), text="File"),
-                OcrTextLine(bbox=(10, 30, 60, 16), text="---"),
-                OcrTextLine(bbox=(10, 50, 80, 16), text="2026-11-21"),
-            ],
-            ocr_text="File\n---\n2026-11-21",
-        ),
-        _one_line_block((10, 90, 90, 16), "Settings"),
-    ]
-    with OllamaClient(transport=httpx.MockTransport(reply_mixed)) as client:
-        done = translate_blocks(mixed_blocks, source_lang="en", target_lang="zh", client=client)
-    assert sent_items == [["File", "Settings"]]
-    assert [b.translated_text for b in done] == ["文件\n---\n2026-11-21", "设置"]
-
-    # 非法方向直接抛 invalid_request（不调用 Ollama）
-    with OllamaClient(transport=httpx.MockTransport(forbid_http)) as no_call:
-        with pytest.raises(LogicError) as bad_dir:
-            translate_blocks(mixed_blocks, source_lang="zh", target_lang="zh", client=no_call)
-    assert bad_dir.value.code == ErrorCode.invalid_request
-
-
-def test_translate_blocks_split_into_token_budget_batches_in_order():
-    words = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
-    lines = [OcrTextLine(bbox=(10, 10 + 20 * i, 300, 16), text=" ".join(words) + f" {i}") for i in range(60)]
-    block = OcrTextBlock(bbox=(10, 10, 300, 1200), lines=lines, ocr_text="…")
-    seen: list[list[str]] = []
-
-    def reply(request: httpx.Request) -> httpx.Response:
-        items = _batch_items(request)
-        seen.append(items)
-        assert json.loads(request.content)["format"]["minItems"] == len(items)
-        return _chat_reply(json.dumps([f"译{item.rsplit(' ', 1)[1]}" for item in items]))
-
-    with OllamaClient(transport=httpx.MockTransport(reply)) as client:
-        done = translate_blocks([block], source_lang="en", target_lang="zh", client=client)
-    assert len(seen) >= 2  # 60 项约 1000 token，超出单批预算
-    assert [item for batch in seen for item in batch] == [line.text for line in lines]  # 顺序不乱、不丢不重
-    assert done[0].translated_text.split("\n") == [f"译{i}" for i in range(60)]
-
-
-@pytest.mark.parametrize(
-    "content, done_reason, needle",
-    [
-        ("not json", "stop", "不是合法 JSON"),
-        ('["只有一项"]', "stop", "数量不匹配"),
-        ('["文件", "   "]', "stop", "译文为空"),
-        ('["文件", 123]', "stop", "不是字符串"),
-        ('["文件", "打开\\n文件夹"]', "stop", "含换行"),
-        ('["文件", "打开', "length", "本批输出被截断"),
-    ],
-)
-def test_translate_blocks_batch_failures_are_explicit(content: str, done_reason: str, needle: str):
-    src_blocks = [_one_line_block((10, 12, 80, 20), "File"), _one_line_block((10, 40, 120, 20), "Open Folder")]
-    with OllamaClient(transport=httpx.MockTransport(lambda _r: _chat_reply(content, done_reason))) as client:
-        with pytest.raises(LogicError) as err:
-            translate_blocks(src_blocks, source_lang="en", target_lang="zh", client=client)
-    assert err.value.code == ErrorCode.translate_failed
-    assert needle in err.value.message

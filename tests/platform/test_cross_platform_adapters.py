@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _contracts import SetupCapability
 from _hotkey import KEY_TABLE, MACOS_MODIFIERS, HotkeyBindings
 from _linux.ibus import IBusCommitter
 from _linux.modifiers import ModifierJanitor
@@ -66,6 +67,7 @@ class _FakeMssShot:
     def __init__(self, size=(20, 10)):
         self.size = size
         self.rgb = b"\x11\x22\x33" * (size[0] * size[1])
+        self.bgra = b"\x33\x22\x11\xff" * (size[0] * size[1])
 
 
 class _FakeMss:
@@ -197,6 +199,9 @@ def test_detect_os_and_factory_protocol():
     assert not hasattr(PlatformAdapter, "capture_region")
     assert hasattr(platform_pkg, "capture_screen_mss")
     assert hasattr(protocol_mod, "capture_screen_mss")
+    assert hasattr(platform_pkg, "crop_capture_region")
+    assert not hasattr(platform_pkg, "crop_png_region")
+    assert not hasattr(protocol_mod, "crop_png_region")
     assert not hasattr(platform_pkg, "capture_region_mss")
     assert not hasattr(protocol_mod, "capture_region_mss")
 
@@ -216,7 +221,8 @@ def test_linux_adapter_capture_focus_inject_and_hotkeys(tmp_path):
     )
     shot_x11 = adapter_x11.capture_screen()
     assert isinstance(shot_x11, ScreenCapture)
-    assert shot_x11.png_bytes.startswith(b"\x89PNG")
+    assert shot_x11.raw_bgra and shot_x11.png_bytes == b""
+    assert shot_x11.pixel_size == (16, 8)
     assert shot_x11.virtual_rect == (-1920, -120, 3840, 1200)
     focus = adapter_x11.current_focus()
     assert focus == FocusTarget(focus_id="501", app_id="kitty", is_terminal=True, is_self=False)
@@ -261,7 +267,7 @@ def test_linux_adapter_capture_focus_inject_and_hotkeys(tmp_path):
         ibus=IBusCommitter(None, available=False),
         janitor=ModifierJanitor(session_type="x11", kb=None, key=None, xdotool=""),
         hotkey_manager_cls=_FakeMgr,
-        ocr_languages=lambda: ["chi_sim", "chi_tra", "eng"],
+        ocr_probe=lambda: SetupCapability(id="ocr_engine", label="本地 OCR 引擎 (RapidOCR)", available=True, required=True, detail="ok"),
     )
     mismatch = adapter_inj.inject_text(
         "hello", target=FocusTarget(focus_id="999", app_id="other", is_terminal=False, is_self=False)
@@ -291,7 +297,8 @@ def test_linux_adapter_capture_focus_inject_and_hotkeys(tmp_path):
     assert ocr_triggered == [True]
     rig.stop()
     caps = adapter_inj.capabilities(BINDINGS)
-    assert any(c.id == "ocr_chi_sim" and c.available for c in caps)
+    assert any(c.id == "ocr_engine" and c.available for c in caps)
+    assert not any(c.id.startswith("ocr_chi_") for c in caps)
     desktop_entry = adapter_inj.render_autostart_desktop(["/opt/ovi/daemon"], workdir=Path("/opt/ovi"))
     assert "Exec=/opt/ovi/daemon" in desktop_entry
     adapter_inj.configure_autostart(enabled=True, command=["/opt/ovi/py", "/opt/ovi/daemon.py", "--background"],
@@ -407,14 +414,15 @@ def test_windows_adapter_focus_terminals_sendinput_clipboard_hotkeys_and_autosta
             listeners.append(_FakeListener(**kw)) or listeners[-1]
         ),
         sleep=sleeps.append,
-        ocr_languages=lambda: ["chi_sim", "chi_tra", "eng"],
+        ocr_probe=lambda: SetupCapability(id="ocr_engine", label="本地 OCR 引擎 (RapidOCR)", available=True, required=True, detail="ok"),
         reg_api=_FakeWinReg,
     )
 
-    # 1. 多屏虚拟桌面全屏抓屏
+    # 1. 多屏虚拟桌面全屏抓屏（内存 BGRA 直出，零全屏 PNG 编码）
     cap = adapter.capture_screen()
     assert isinstance(cap, ScreenCapture)
-    assert cap.png_bytes.startswith(b"\x89PNG")
+    assert cap.raw_bgra and cap.png_bytes == b""
+    assert cap.pixel_size == (16, 8)
     assert cap.virtual_rect == (-1920, 0, 4480, 1440)
 
     # 2. 终端进程名全集识别
@@ -593,7 +601,7 @@ def test_macos_adapter_bundles_paste_hotkeys_plist_and_permissions(tmp_path: Pat
         ),
         sleep=sleeps.append,
         temp_dir=tmp_path / "mac_tmp",
-        ocr_languages=lambda: ["chi_sim", "chi_tra", "eng"],
+        ocr_probe=lambda: SetupCapability(id="ocr_engine", label="本地 OCR 引擎 (RapidOCR)", available=True, required=True, detail="ok"),
     )
 
     # 1. 全屏抓屏（不再存在废弃 capture_fullscreen / capture_region）
@@ -1062,14 +1070,16 @@ def test_sound_device_source_single_source_in_platform_common():
     assert lifecycle == ["init", "start", "stop", "close"]
 
 
-def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
-    """三端全屏抓拍与唯一裁切口契约：X11/Win/Mac 优先 mss 抓 monitors[0]，Wayland 只走 Portal 整屏且失败原样报错，
-    macOS 兜底 screencapture -x 全屏；crop_png_region 覆盖 200%/150% HiDPI、负坐标多屏与越界钳制。"""
+def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path, monkeypatch):
+    """三端全屏抓拍与唯一裁切口契约：X11/Win/Mac 优先 mss 内存 BGRA 抓 monitors[0]（零全屏 PNG 编码），
+    Wayland 只走 Portal 整屏且失败原样报错，macOS 兜底 screencapture -x 全屏；
+    crop_capture_region 覆盖 BGRA 内存直切与 PNG 兜底、200%/150% HiDPI、负坐标多屏与越界钳制。"""
     from types import SimpleNamespace
+    import mss.tools
     from PIL import Image
-    from _platform.protocol import ScreenCapture, crop_png_region
+    from _platform.protocol import ScreenCapture, crop_capture_region
 
-    # 1. 构造 800x600 物理 PNG，其中 (200..400, 100..300) 为特征色 (18, 171, 86)
+    # 1. 构造 800x600 物理图像，其中 (200..400, 100..300) 为特征色 RGB(18, 171, 86)
     img = Image.new("RGB", (800, 600), (15, 23, 42))
     for y in range(100, 300):
         for x in range(200, 400):
@@ -1077,40 +1087,49 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     full_png = buf.getvalue()
+    # 同步构造同画面的 BGRA 内存缓冲（B, G, R, A）验证内存直切通道无 R/B 互换
+    rgba_bytes = img.convert("RGBA").tobytes("raw", "BGRA")
+    bgra_shot = ScreenCapture(virtual_rect=(0, 0, 400, 300), pixel_size=(800, 600), raw_bgra=rgba_bytes)
+    png_shot = ScreenCapture(virtual_rect=(0, 0, 400, 300), pixel_size=(800, 600), png_bytes=full_png)
 
-    # 1a. 200% HiDPI：逻辑虚拟桌面 (0,0,400,300) 上选 (100,50,100,100) → 精确裁出 200x200 绿色区域
-    cropped_bytes = crop_png_region(full_png, (0, 0, 400, 300), (100, 50, 100, 100))
-    with Image.open(io.BytesIO(cropped_bytes)) as cropped:
-        assert cropped.size == (200, 200)
-        assert cropped.getpixel((100, 100))[:3] == (18, 171, 86)
+    # 1a. 200% HiDPI：内存 BGRA 与 PNG 兜底均精确裁出 200x200 绿色区域 (18, 171, 86)
+    for shot in (bgra_shot, png_shot):
+        cropped_bytes = crop_capture_region(shot, (0, 0, 400, 300), (100, 50, 100, 100))
+        with Image.open(io.BytesIO(cropped_bytes)) as cropped:
+            assert cropped.size == (200, 200)
+            assert cropped.getpixel((100, 100))[:3] == (18, 171, 86)
 
     # 1b. 负坐标多屏 150% HiDPI：逻辑 (-400,-100,600,200) 对应物理 900x300，选 (-300,-50,100,50) → 物理 (150,75,150,75)
     neg_img = Image.new("RGB", (900, 300), (10, 20, 30))
     for y in range(75, 150):
         for x in range(150, 300):
             neg_img.putpixel((x, y), (220, 90, 40))
-    neg_buf = io.BytesIO()
-    neg_img.save(neg_buf, format="PNG")
-    neg_cropped = crop_png_region(neg_buf.getvalue(), (-400, -100, 600, 200), (-300, -50, 100, 50))
+    neg_shot = ScreenCapture(
+        virtual_rect=(-400, -100, 600, 200),
+        pixel_size=(900, 300),
+        raw_bgra=neg_img.convert("RGBA").tobytes("raw", "BGRA"),
+    )
+    neg_cropped = crop_capture_region(neg_shot, (-400, -100, 600, 200), (-300, -50, 100, 50))
     with Image.open(io.BytesIO(neg_cropped)) as im_neg:
         assert im_neg.size == (150, 75)
         assert im_neg.getpixel((75, 35))[:3] == (220, 90, 40)
 
     # 1c. 越界选区（部分越界、完全越界右下与左上）均安全钳制且宽/高 >= 1；非法入参显式抛 ValueError
-    with Image.open(io.BytesIO(crop_png_region(full_png, (0, 0, 400, 300), (350, 260, 100, 80)))) as im_edge:
+    with Image.open(io.BytesIO(crop_capture_region(bgra_shot, (0, 0, 400, 300), (350, 260, 100, 80)))) as im_edge:
         assert im_edge.size == (100, 80)
-    with Image.open(io.BytesIO(crop_png_region(full_png, (0, 0, 400, 300), (500, 400, 50, 50)))) as im_br:
+    with Image.open(io.BytesIO(crop_capture_region(bgra_shot, (0, 0, 400, 300), (500, 400, 50, 50)))) as im_br:
         assert im_br.size == (1, 1)
-    with Image.open(io.BytesIO(crop_png_region(full_png, (0, 0, 400, 300), (-100, -80, 40, 20)))) as im_tl:
+    with Image.open(io.BytesIO(crop_capture_region(bgra_shot, (0, 0, 400, 300), (-100, -80, 40, 20)))) as im_tl:
         assert im_tl.size == (1, 1)
     with pytest.raises(ValueError):
-        crop_png_region(b"", (0, 0, 400, 300), (10, 10, 20, 20))
+        crop_capture_region(ScreenCapture(virtual_rect=(0, 0, 400, 300)), (0, 0, 400, 300), (10, 10, 20, 20))
     with pytest.raises(ValueError):
-        crop_png_region(full_png, (0, 0, 0, 300), (10, 10, 20, 20))
+        crop_capture_region(bgra_shot, (0, 0, 0, 300), (10, 10, 20, 20))
     with pytest.raises(ValueError):
-        crop_png_region(full_png, (0, 0, 400, 300), (10, 10, 0, 20))
+        crop_capture_region(bgra_shot, (0, 0, 400, 300), (10, 10, 0, 20))
 
-    # 2. Linux X11 / Windows / macOS 均通过 capture_screen_mss 抓取 monitors[0] 整屏
+    # 2. Linux X11 / Windows / macOS 均通过 capture_screen_mss 抓取 monitors[0] 内存 BGRA，严禁调用 mss.tools.to_png
+    monkeypatch.setattr(mss.tools, "to_png", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不得做全屏 PNG 编码")))
     grabbed_boxes: list[dict] = []
 
     def _make_mss_factory(mon0: dict):
@@ -1125,7 +1144,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
 
             def grab(self, box):
                 grabbed_boxes.append(dict(box))
-                return SimpleNamespace(rgb=bytes([20, 40, 60]) * (16 * 12), size=(16, 12))
+                return SimpleNamespace(bgra=bytes([60, 40, 20, 255]) * (16 * 12), size=(16, 12))
 
         return _ScopedMss
 
@@ -1135,7 +1154,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
         uinput_factory=None,
     )
     shot_x11 = linux_x11.capture_screen()
-    assert shot_x11.png_bytes.startswith(b"\x89PNG")
+    assert shot_x11.raw_bgra and shot_x11.png_bytes == b"" and shot_x11.pixel_size == (16, 12)
     assert shot_x11.virtual_rect == (0, 0, 3840, 2160)
     assert grabbed_boxes[-1] == {"left": 0, "top": 0, "width": 3840, "height": 2160}
 
@@ -1143,7 +1162,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
         mss_factory=_make_mss_factory({"left": -2880, "top": 0, "width": 5760, "height": 1620})
     )
     shot_win = win.capture_screen()
-    assert shot_win.png_bytes.startswith(b"\x89PNG")
+    assert shot_win.raw_bgra and shot_win.png_bytes == b"" and shot_win.pixel_size == (16, 12)
     assert shot_win.virtual_rect == (-2880, 0, 5760, 1620)
     assert grabbed_boxes[-1] == {"left": -2880, "top": 0, "width": 5760, "height": 1620}
 
@@ -1152,7 +1171,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
     )
     mac_mss = MacOSPlatformAdapter(macos_api=mac_mss_api, temp_dir=tmp_path / "mac_mss")
     shot_mac_mss = mac_mss.capture_screen()
-    assert shot_mac_mss.png_bytes.startswith(b"\x89PNG")
+    assert shot_mac_mss.raw_bgra and shot_mac_mss.png_bytes == b"" and shot_mac_mss.pixel_size == (16, 12)
     assert shot_mac_mss.virtual_rect == (0, 0, 1512, 982)
     assert grabbed_boxes[-1] == {"left": 0, "top": 0, "width": 1512, "height": 982}
 
@@ -1165,11 +1184,11 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
 
     linux_wl = LinuxPlatformAdapter(
         environ={"XDG_SESSION_TYPE": "wayland"},
-        portal_capture_fn=lambda: ScreenCapture(png_bytes=full_png, virtual_rect=(0, 0, 800, 600)),
+        portal_capture_fn=lambda: ScreenCapture(png_bytes=full_png, pixel_size=(800, 600), virtual_rect=(0, 0, 800, 600)),
         mss_factory=_forbid_mss,
         uinput_factory=None,
     )
-    assert linux_wl.capture_screen() == ScreenCapture(png_bytes=full_png, virtual_rect=(0, 0, 800, 600))
+    assert linux_wl.capture_screen() == ScreenCapture(png_bytes=full_png, pixel_size=(800, 600), virtual_rect=(0, 0, 800, 600))
 
     linux_wl_empty = LinuxPlatformAdapter(
         environ={"XDG_SESSION_TYPE": "wayland"},
@@ -1177,7 +1196,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
         mss_factory=_forbid_mss,
         uinput_factory=None,
     )
-    with pytest.raises(RuntimeError, match="^Wayland Portal Screenshot 返回空 PNG$"):
+    with pytest.raises(RuntimeError, match="Wayland Portal Screenshot 返回空图像"):
         linux_wl_empty.capture_screen()
 
     portal_denied = RuntimeError("Wayland Portal Screenshot 被拒绝 (response=2)")
@@ -1211,7 +1230,7 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
     )
     mac = MacOSPlatformAdapter(macos_api=mac_api, temp_dir=mac_fb_dir)
     out_mac = mac.capture_screen()
-    assert out_mac == ScreenCapture(png_bytes=full_png, virtual_rect=(0, 0, 800, 600))
+    assert out_mac == ScreenCapture(png_bytes=full_png, pixel_size=(800, 600), virtual_rect=(0, 0, 800, 600))
     assert seen_cmds[-1][:2] == ["screencapture", "-x"] and len(seen_cmds[-1]) == 3
     assert list(mac_fb_dir.iterdir()) == []
 
@@ -1223,14 +1242,13 @@ def test_capture_screen_and_crop_across_linux_windows_macos(tmp_path: Path):
         mac_no_bin.capture_screen()
 
 
-def test_capture_screen_mss_monitors_validation_and_empty_png(monkeypatch):
-    """capture_screen_mss 边界校验：monitors 缺失/非法尺寸或 PNG 编码空字节必须显式抛 RuntimeError。"""
+def test_capture_screen_mss_monitors_validation_and_empty_bgra():
+    """capture_screen_mss 边界校验：monitors 缺失/非法尺寸或 BGRA 缓冲空/长度不匹配必须显式抛 RuntimeError。"""
     from types import SimpleNamespace
-    import mss.tools
 
     from _platform.protocol import capture_screen_mss
 
-    def _bad_mss(monitors_val):
+    def _bad_mss(monitors_val, *, bgra=b"\x00\x00\x00\xff", size=(1, 1)):
         class _BadMss:
             monitors = monitors_val
 
@@ -1241,7 +1259,7 @@ def test_capture_screen_mss_monitors_validation_and_empty_png(monkeypatch):
                 return False
 
             def grab(self, _box):
-                return SimpleNamespace(rgb=b"\x00\x00\x00", size=(1, 1))
+                return SimpleNamespace(bgra=bgra, size=size)
 
         return _BadMss
 
@@ -1255,9 +1273,10 @@ def test_capture_screen_mss_monitors_validation_and_empty_png(monkeypatch):
         with pytest.raises(RuntimeError):
             capture_screen_mss(_bad_mss(bad_monitors))
 
-    monkeypatch.setattr(mss.tools, "to_png", lambda _rgb, _size: b"")
-    with pytest.raises(RuntimeError, match="空字节"):
-        capture_screen_mss(_bad_mss([{"left": 0, "top": 0, "width": 1920, "height": 1080}]))
+    with pytest.raises(RuntimeError, match="BGRA 缓冲异常"):
+        capture_screen_mss(_bad_mss([{"left": 0, "top": 0, "width": 1920, "height": 1080}], bgra=b"", size=(2, 2)))
+    with pytest.raises(RuntimeError, match="BGRA 缓冲异常"):
+        capture_screen_mss(_bad_mss([{"left": 0, "top": 0, "width": 1920, "height": 1080}], bgra=b"\x00" * 3, size=(1, 1)))
 
 
 def test_pynput_hotkeys_modifier_and_own_binding_do_not_close_overlay():

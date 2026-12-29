@@ -5,15 +5,14 @@
 - `refresh_audio_devices` / `list_audio_input_devices` / `resolve_audio_input_device`：
   跨平台热插拔 PortAudio 刷新、Host API 择优列举与 3 级设备解析；
 - `SoundDeviceSource` & `play_beep`：跨平台线程安全麦克风源与提示音（严格锁序 `_BEEP_LOCK -> _AUDIO_LOCK`）；
-- `check_focus_and_self_guard`：三端统一的焦点/自窗口注入护栏；
-- `probe_ocr_capabilities`：三端统一的 OCR 语言包能力自检。
+- `check_focus_and_self_guard`：三端统一的焦点/自窗口注入护栏。
 """
 from __future__ import annotations
 
 import struct
 import sys
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 
 from _capture import SAMPLE_RATE, PcmSink
@@ -22,9 +21,7 @@ from _contracts import (
     AudioInputListResponse,
     ErrorCode,
     LogicError,
-    SetupCapability,
 )
-from _ocr import default_ocr_languages
 from _platform.detect import detect_os
 from _platform.protocol import FocusTarget, PasteResult
 
@@ -633,30 +630,3 @@ def check_focus_and_self_guard(
             uncertain=False,
         )
     return None
-
-
-def probe_ocr_capabilities(
-    ocr_languages: Callable[[], Iterable[str]] | None,
-    *,
-    missing_prefix: str = "tesseract 缺少",
-) -> list[SetupCapability]:
-    """公共 OCR 语言包能力自检（默认识别语言逐项，见 `_ocr.default_ocr_languages`）。"""
-    if ocr_languages is None:
-        return []
-    try:
-        langs = set(ocr_languages())
-        err: str | None = None
-    except Exception as exc:
-        langs, err = set(), str(exc)
-    caps: list[SetupCapability] = []
-    for code, label in default_ocr_languages():
-        caps.append(
-            SetupCapability(
-                id=f"ocr_{code}",
-                label=label,
-                available=code in langs,
-                required=True,
-                detail=err or (None if code in langs else f"{missing_prefix} {code} 语言包"),
-            )
-        )
-    return caps

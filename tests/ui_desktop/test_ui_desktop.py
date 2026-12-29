@@ -393,6 +393,8 @@ def test_selector_reverse_drag_negative_origin_and_dual_mode_reuse(
 def test_selector_under_8px_ignored_and_right_click_or_esc_cancels(
     qapp: QApplication,
 ) -> None:
+    from _platform.protocol import ScreenCapture
+
     with pytest.raises(ValueError):
         RedCrosshairSelector(b"", virtual_geometry=(0, 0, 300, 200))
     with pytest.raises(ValueError):
@@ -401,6 +403,16 @@ def test_selector_under_8px_ignored_and_right_click_or_esc_cancels(
         RedCrosshairSelector(None, virtual_geometry=(0, 0, 300, 200))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         RedCrosshairSelector(_make_png(100, 100), virtual_geometry=(0, 0, 0, 100))
+    with pytest.raises(ValueError):
+        RedCrosshairSelector(ScreenCapture(virtual_rect=(0, 0, 300, 200)), virtual_geometry=(0, 0, 300, 200))
+
+    # 内存 BGRA 零 PNG 解码：B=0x33, G=0x77, R=0xbb, A=0x00 → 渲染必须保持不透明 RGB(0xbb, 0x77, 0x33)（无 R/B 互换）
+    raw_bgra = bytes([0x33, 0x77, 0xBB, 0x00]) * (16 * 12)
+    bgra_img = theme.decode_capture_image(
+        ScreenCapture(virtual_rect=(0, 0, 16, 12), pixel_size=(16, 12), raw_bgra=raw_bgra)
+    )
+    px = bgra_img.pixelColor(4, 4)
+    assert (px.red(), px.green(), px.blue(), px.alpha()) == (0xBB, 0x77, 0x33, 255)
 
     selected: list[tuple[int, int, int, int]] = []
     cancelled: list[str] = []
@@ -705,39 +717,33 @@ def test_inplace_layout_segments_start_at_head_slots_shrink_then_extend(qapp: QA
         layout_translated_block(_ocr_block(lines, "只有一行译文"))
 
 
-def test_inplace_layout_font_size_and_baseline_from_line_ink_on_real_tesseract(qapp: QApplication) -> None:
+def test_inplace_layout_font_size_and_baseline_from_line_ink_on_real_rapidocr(qapp: QApplication) -> None:
     """原字号按行内墨迹换算、块内取中位数，基线由紧框上沿换算：无下行字母行、带括号代码行、中文行、
-    单行无下行字母块，对 ocr_samples 生成的截图跑真实 Tesseract，字号与基线都在真值 ±1px 内。"""
+    单行无下行字母块，对 ocr_samples 生成的截图跑真实 RapidOCR，字号与基线都在真值 ±1px 内。"""
     from PIL import ImageFont
 
-    from _contracts import LogicError
-    from _ocr import clear_language_cache, list_tesseract_languages
+    from _ocr import probe_ocr_engine
     from _ocr_layout import extract_ocr_layout
     from tests.logic.ocr_samples import CJK, CJK_SC, MONO, SANS, all_samples, fonts_missing
 
-    clear_language_cache()
-    try:
-        langs = set(list_tesseract_languages())
-    except LogicError as exc:
-        pytest.skip(f"Tesseract 不可用: {exc.message}")
-    missing = [lang for lang in ("eng", "chi_sim") if lang not in langs]
-    if missing:
-        pytest.skip(f"本机未安装 tesseract 语言包: {missing}")
+    cap = probe_ocr_engine()
+    if not cap.available:
+        pytest.skip(f"RapidOCR 不可用: {cap.detail}")
     reason = fonts_missing()
     if reason:
         pytest.skip(reason)
 
-    cases = (  # (样本, 真值字体, 真值字号, 字面序号, 识别语言)
-        ("menu", SANS, 14, 0, "eng"),
-        ("code", MONO, 14, 0, "eng"),
-        ("chinese_paragraph", CJK, 16, CJK_SC, "chi_sim+eng"),
-        ("dark_paragraph", SANS, 14, 0, "eng"),  # 第二块是单行、无下行字母
+    cases = (  # (样本, 真值字体, 真值字号, 字面序号)
+        ("menu", SANS, 14, 0),
+        ("code", MONO, 14, 0),
+        ("chinese_paragraph", CJK, 16, CJK_SC),
+        ("dark_paragraph", SANS, 14, 0),  # 第二块是单行、无下行字母
     )
     checked = 0
-    for name, path, size, index, lang in cases:
+    for name, path, size, index in cases:
         sample = all_samples()[name]
         truth_font = ImageFont.truetype(path, size, index=index)
-        _w, _h, _text, blocks = extract_ocr_layout(sample.png, lang=lang)
+        _w, _h, _text, blocks = extract_ocr_layout(sample.png)
         for block in blocks:
             for line, row in zip(block.lines, layout_ocr_block(block).rows):
                 center = line.bbox[1] + line.bbox[3] / 2

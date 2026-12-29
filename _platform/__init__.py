@@ -18,7 +18,7 @@ from _platform.protocol import (
     ScreenCapture,
     VirtualRect,
     capture_screen_mss,
-    crop_png_region,
+    crop_capture_region,
 )
 
 # PEP 562 延迟导出 `_platform.certs`，防止 `python3 -m _platform.certs` 触发 runpy 预导入告警
@@ -58,7 +58,7 @@ __all__ = [
     "VirtualRect",
     "capture_screen_mss",
     "create_platform_adapter",
-    "crop_png_region",
+    "crop_capture_region",
     "detect_os",
     "discover_lan_ipv4s",
     "ensure_tls_certificates",

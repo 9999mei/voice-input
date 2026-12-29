@@ -1,4 +1,4 @@
-"""_ocr_layout 排版提取：留白与放大倍数的坐标还原、分列成行、块带行列表，及 2~5px 环形背景色采样单测。"""
+"""_ocr_layout 排版提取：RGB 解码、墨迹紧框收敛、0 命中自动对比度兜底、分块成行与环形背景采色单测。"""
 from __future__ import annotations
 
 import io
@@ -7,25 +7,16 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-import _ocr_layout
-from _contracts import (
-    ErrorCode,
-    LogicError,
-    OCR_PREPROCESS_STARTER_TEMPLATES,
-    OcrBinarizeMode,
-    OcrPreprocessParams,
-    OcrPreprocessPreset,
-    OcrRunMode,
-)
-from _ocr import OCR_TIMEOUT_S, clear_language_cache, list_tesseract_languages
+from _contracts import ErrorCode, LogicError
+from _ocr import RapidOcrLine, RapidOcrWord
 from _ocr_layout import (
     extract_ocr_layout,
-    extract_ocr_layout_with_meta,
-    extract_ocr_text_with_meta,
+    extract_ocr_layout_result,
+    extract_ocr_text,
     sample_ring_colors,
+    tighten_ink_box,
 )
-from _ocr_preprocess import OCR_BORDER_PX
-from tests.logic.ocr_samples import bbox_close, dark_low_contrast_sample, fonts_missing, text_similar
+from tests.logic.ocr_samples import dark_low_contrast_sample, fonts_missing, text_similar
 
 
 def _png_bytes(img: Image.Image) -> bytes:
@@ -34,49 +25,32 @@ def _png_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def test_coordinates_undo_padding_and_upscale_and_blocks_carry_lines():
+def test_layout_blocks_lines_word_filtering_and_ring_color_sampling():
     # 原图 320x200：上半区深底 #1e293b，下半区浅底 #f1f5f9
     img = Image.new("RGB", (320, 200), (241, 245, 249))
     draw = ImageDraw.Draw(img)
     draw.rectangle([0, 0, 320, 100], fill=(30, 41, 59))
-    # 在第一个文字框内部及 1px 紧贴边缘故意画白色像素，验证 2~5px 环形采样不受字形边缘污染
-    draw.rectangle([19, 19, 101, 65], fill=(255, 255, 255))
+    # 文字区域内画对比墨迹（验证 tighten_ink_box 收敛到真实墨迹，且 2~5px 环形采色不受字形污染）
+    draw.rectangle([20, 20, 59, 37], fill=(240, 240, 240))
+    draw.rectangle([20, 44, 99, 63], fill=(240, 240, 240))
+    draw.rectangle([220, 20, 289, 37], fill=(240, 240, 240))
+    draw.rectangle([24, 120, 73, 137], fill=(20, 20, 20))
+    draw.rectangle([24, 142, 75, 159], fill=(20, 20, 20))
 
-    pad, scale = OCR_BORDER_PX, 2
+    def fake_recognize(_rgb: np.ndarray) -> list[RapidOcrLine]:
+        return [
+            # DBNet 行高框比实际墨迹略宽略高，经 tighten_ink_box 后应精确收敛回 (20,20)-(60,38)
+            RapidOcrLine(18, 17, 62, 41, "你 好", 0.96, words=(RapidOcrWord(19, 18, 61, 40, "你好", 0.96),)),
+            RapidOcrLine(18, 42, 102, 66, "世 界", 0.95),
+            RapidOcrLine(218, 18, 292, 40, "Settings", 0.94),
+            # 低置信度噪点与低置信单符号噪点均应被过滤
+            RapidOcrLine(150, 44, 170, 62, "noise", 0.12),
+            RapidOcrLine(5, 70, 9, 88, "|", 0.30),
+            RapidOcrLine(22, 118, 76, 140, "Hello", 0.97),
+            RapidOcrLine(22, 140, 78, 162, "world", 0.96),
+        ]
 
-    def at(v: int) -> int:  # 原图坐标 → OCR 输入图坐标（放大后再加留白）
-        return pad + scale * v
-
-    def fake_data_runner(ocr_img: Image.Image, lang: str, timeout: int = 0) -> dict:
-        assert timeout == OCR_TIMEOUT_S
-        assert ocr_img.mode == "L" and ocr_img.size == (320 * scale + 2 * pad, 200 * scale + 2 * pad)
-        # 模拟：
-        # 1) 第 1、2 行相邻中文（同一块、逐行保留，去汉字间空格）
-        # 2) 同一行右侧大间距（x=220）独立列 "Settings"（分列拆开、自成一块）
-        # 3) 低置信度噪点（conf=8 与单符号噪点 '|' conf=30，应被过滤）
-        # 4) 下半区浅底两行英文（同一块、逐行保留）
-        xs, ys = [20, 42, 220, 20, 150, 5, 24, 24], [20, 20, 20, 44, 44, 70, 120, 142]
-        ws, hs = [18, 18, 70, 80, 20, 4, 50, 52], [18, 18, 18, 20, 18, 18, 18, 18]
-        return {
-            "level": [5] * 8,
-            "page_num": [1] * 8,
-            "block_num": [1, 1, 1, 1, 1, 1, 2, 2],
-            "par_num": [1] * 8,
-            "line_num": [1, 1, 1, 2, 2, 3, 1, 2],
-            "left": [at(x) for x in xs],
-            "top": [at(y) for y in ys],
-            "width": [scale * w for w in ws],
-            "height": [scale * h for h in hs],
-            "conf": [92, 90, 88, 95, 8, 30, 91, 89],
-            "text": ["你", "好", "Settings", "世 界", "noise", "|", "Hello", "world"],
-        }
-
-    w, h, full_text, blocks = extract_ocr_layout(
-        _png_bytes(img),
-        lang="chi_sim+eng",
-        runner_data=fake_data_runner,
-        languages_fn=lambda: ["chi_sim", "eng"],
-    )
+    w, h, full_text, blocks = extract_ocr_layout(_png_bytes(img), recognize_fn=fake_recognize)
     assert (w, h) == (320, 200)
     assert [[(line.bbox, line.text, line.soft_wrap) for line in b.lines] for b in blocks] == [
         [((20, 20, 40, 18), "你好", False), ((20, 44, 80, 20), "世界", False)],
@@ -84,390 +58,99 @@ def test_coordinates_undo_padding_and_upscale_and_blocks_carry_lines():
         [((24, 120, 50, 18), "Hello", False), ((24, 142, 52, 18), "world", False)],
     ]
     assert [(b.bbox, b.ocr_text, b.bg_color, b.fg_color) for b in blocks] == [
-        ((20, 20, 80, 44), "你好\n世界", "#1e293b", "#f8fafc"),  # 深底采样 + 浅色前景
+        ((20, 20, 80, 44), "你好\n世界", "#1e293b", "#f8fafc"),
         ((220, 20, 70, 18), "Settings", "#1e293b", "#f8fafc"),
-        ((24, 120, 52, 40), "Hello\nworld", "#f1f5f9", "#0f172a"),  # 浅底采样 + 深色前景
+        ((24, 120, 52, 40), "Hello\nworld", "#f1f5f9", "#0f172a"),
     ]
-    assert full_text == "你好\n世界\n\nSettings\n\nHello\nworld"  # 块间空一行，噪点已滤掉
+    assert full_text == "你好\n世界\n\nSettings\n\nHello\nworld"
+    assert extract_ocr_text(_png_bytes(img), recognize_fn=fake_recognize) == full_text
 
 
-def test_line_box_ignores_abnormally_tall_word_boxes_only_in_lines_with_cjk():
-    """含中日韩字的行：Tesseract 给出的约 1.5 倍高异常词框（含被认成半角的逗号）不撑高行框；纯拉丁文行不过滤。"""
-    pad, scale = OCR_BORDER_PX, 2
-    # (x, y, w, h, 词, 行号)：中文行正常字高 16，逗号与「並」是 25 高的异常框；拉丁文行词高 18 与 10 并存
-    words = [
-        (20, 20, 32, 16, "權重", 1), (54, 17, 4, 25, ",", 1), (60, 17, 16, 25, "並", 1), (78, 20, 32, 16, "核對", 1),
-        (20, 70, 80, 18, "config.json", 2), (104, 76, 8, 10, "a", 2), (116, 76, 14, 10, "in", 2),
-    ]
+def test_tighten_ink_box_tightens_flat_bg_and_preserves_box_on_textured_bg():
+    # 平坦白底黑块：宽松 DBNet 框 (16, 14, 74, 46) 收敛到精确墨迹 (20, 20, 70, 36)
+    flat = np.full((60, 100, 3), 255, dtype=np.uint8)
+    flat[20:36, 20:70] = (25, 30, 35)
+    assert tighten_ink_box(flat, 16, 14, 74, 46) == (20, 20, 70, 36)
 
-    def fake_data_runner(_img: Image.Image, lang: str, timeout: int = 0) -> dict:
-        return {
-            "level": [5] * len(words),
-            "line_num": [w[5] for w in words],
-            "left": [pad + scale * w[0] for w in words],
-            "top": [pad + scale * w[1] for w in words],
-            "width": [scale * w[2] for w in words],
-            "height": [scale * w[3] for w in words],
-            "conf": [90] * len(words),
-            "text": [w[4] for w in words],
-        }
-
-    _w, _h, _text, blocks = extract_ocr_layout(
-        _png_bytes(Image.new("RGB", (400, 120), "white")),
-        lang="chi_tra+eng",
-        runner_data=fake_data_runner,
-        languages_fn=lambda: ["chi_tra", "eng"],
-    )
-    lines = [(line.text, line.bbox) for block in blocks for line in block.lines]
-    assert lines == [("權重,並核對", (20, 20, 90, 16)), ("config.json a in", (20, 70, 110, 18))]
+    # 复杂高方差噪点/照片背景：保持原 DBNet 框不误裁
+    rng = np.random.default_rng(42)
+    noisy = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
+    assert tighten_ink_box(noisy, 16, 14, 74, 46) == (16, 14, 74, 46)
 
 
 def test_ring_color_sampling_luma_boundary_and_tight_crop_fallback():
-    # L = 0.299*139 + 0.587*139 + 0.114*139 = 139.0 < 140 → #f8fafc
     dark_arr = np.full((40, 40, 3), 139, dtype=np.uint8)
     bg1, fg1 = sample_ring_colors(dark_arr, (10, 10, 15, 15))
-    assert bg1 == "#8b8b8b"
-    assert fg1 == "#f8fafc"
+    assert bg1 == "#8b8b8b" and fg1 == "#f8fafc"
 
-    # L = 140.0 >= 140 → #0f172a
     light_arr = np.full((40, 40, 3), 140, dtype=np.uint8)
     bg2, fg2 = sample_ring_colors(light_arr, (10, 10, 15, 15))
-    assert bg2 == "#8c8c8c"
-    assert fg2 == "#0f172a"
+    assert bg2 == "#8c8c8c" and fg2 == "#0f172a"
 
-    # 紧贴全图四边（外环无 2~5px 余量）时仍能稳定回退采样不抛错
     tight_arr = np.full((12, 12, 3), (20, 30, 40), dtype=np.uint8)
     bg3, fg3 = sample_ring_colors(tight_arr, (0, 0, 12, 12))
-    assert bg3 == "#141e28"
-    assert fg3 == "#f8fafc"
+    assert bg3 == "#141e28" and fg3 == "#f8fafc"
 
 
-def test_extract_ocr_layout_error_paths():
-    with pytest.raises(LogicError) as empty_err:
-        extract_ocr_layout(b"", languages_fn=lambda: ["chi_sim", "eng"])
-    assert empty_err.value.code == ErrorCode.invalid_request
+def test_zero_hit_triggers_single_autocontrast_fallback_preserving_original_colors():
+    # 深底极低对比图 #181e2c + 浅灰字 #2a303e：首轮返回空，自动对副本 autocontrast 重试后命中，且贴片仍采原图深底色
+    img = Image.new("RGB", (200, 60), (24, 30, 44))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 18, 160, 36], fill=(42, 48, 62))
 
-    img_bytes = _png_bytes(Image.new("RGB", (40, 20), "white"))
-    with pytest.raises(LogicError) as lang_err:
-        extract_ocr_layout(img_bytes, lang="jpn", languages_fn=lambda: ["chi_sim", "eng"])
-    assert lang_err.value.code == ErrorCode.ocr_language_missing
+    seen_peaks: list[int] = []
 
-    with pytest.raises(LogicError) as blank_err:
-        extract_ocr_layout(
-            img_bytes,
-            lang="eng",
-            languages_fn=lambda: ["eng"],
-            runner_data=lambda img, lang, timeout: {"level": [5], "text": ["   "], "conf": [-1]},
-        )
-    assert blank_err.value.code == ErrorCode.ocr_failed
-    assert blank_err.value.message == "没有识别到文字"
+    def fake_recognize(rgb: np.ndarray) -> list[RapidOcrLine]:
+        peak = int(rgb.max()) - int(rgb.min())
+        seen_peaks.append(peak)
+        if len(seen_peaks) == 1:
+            return []
+        return [RapidOcrLine(20, 18, 160, 36, "Dark Status", 0.99)]
 
-
-def _word_data(word: str, conf: float, *, x: int = 12, y: int = 12, w: int = 60, h: int = 16) -> dict:
-    if not word:
-        return {"level": [5], "text": [""], "conf": [-1]}
-    pad, scale = OCR_BORDER_PX, 2
-    return {
-        "level": [5],
-        "page_num": [1],
-        "block_num": [1],
-        "par_num": [1],
-        "line_num": [1],
-        "left": [pad + scale * x],
-        "top": [pad + scale * y],
-        "width": [scale * w],
-        "height": [scale * h],
-        "conf": [conf],
-        "text": [word],
-    }
-
-
-def _make_preset(pid: str, name: str, *, enabled: bool = True, **params) -> OcrPreprocessPreset:
-    return OcrPreprocessPreset(id=pid, name=name, enabled=enabled, **params)
-
-
-def test_sequential_engine_all_five_run_meta_states_and_tie_breaker(monkeypatch):
-    img_bytes = _png_bytes(Image.new("RGB", (120, 60), (255, 255, 255)))
-    ticks = iter([10.0, 10.042] * 12)
-    clock = lambda: next(ticks)  # noqa: E731
-
-    # 态 1：0 启用预设（含停用预设）→ 仅跑 1 次默认原图
-    calls_1: list[int] = []
-
-    def runner_1(_img, lang, timeout=0):
-        calls_1.append(1)
-        return _word_data("Original", 88.0)
-
-    r1 = extract_ocr_layout_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=runner_1,
-        languages_fn=lambda: ["eng"],
-        presets=[_make_preset("off1", "已停用", enabled=False, invert=True)],
-        clock=clock,
-    )
-    assert len(calls_1) == 1
-    assert r1.ocr_text == "Original"
-    assert r1.meta.run_mode == OcrRunMode.original
-    assert r1.meta.matched_preset_id is None
-    assert r1.meta.matched_preset_name == "默认原图"
-    assert r1.meta.matched_rank is None
-    assert r1.meta.early_stopped is False and r1.meta.fallback_to_original is False
-    assert r1.meta.elapsed_ms == 42 and r1.meta.confidence == 88
-    assert [(a.label, a.rank, a.accepted) for a in r1.meta.attempts] == [("默认原图", None, True)]
-
-    # 态 2：草稿试识别 → 仅跑 1 次草稿，且 extract_ocr_text_with_meta 不采环形底色
-    color_calls = {"n": 0}
-    orig_sample = _ocr_layout.sample_ring_colors
-
-    def spy_color(rgb_arr, bbox):
-        color_calls["n"] += 1
-        return orig_sample(rgb_arr, bbox)
-
-    monkeypatch.setattr(_ocr_layout, "sample_ring_colors", spy_color)
-    calls_2: list[int] = []
-
-    def runner_2(_img, lang, timeout=0):
-        calls_2.append(1)
-        return _word_data("DraftText", 91.0)
-
-    r2 = extract_ocr_text_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=runner_2,
-        languages_fn=lambda: ["eng"],
-        presets=[_make_preset("p1", "预设一", enabled=True, invert=True)],
-        preprocess_params=OcrPreprocessParams(contrast=1.8),
-        clock=clock,
-    )
-    assert len(calls_2) == 1 and color_calls["n"] == 0
-    assert r2.text == "DraftText"
-    assert r2.meta.run_mode == OcrRunMode.draft_params
-    assert r2.meta.matched_preset_id is None
-    assert r2.meta.matched_preset_name == "当前调参草稿"
-    assert r2.meta.matched_rank is None
-    assert r2.meta.early_stopped is False and r2.meta.fallback_to_original is False
-    assert [(a.label, a.rank, a.accepted) for a in r2.meta.attempts] == [("当前调参草稿", None, True)]
-
-    # 态 3：3 条启用预设中顺位 2 达标 → 早停，仅跑 2 次（不跑顺位 3 与原图）
-    presets_3 = [
-        _make_preset("p1", "预设一", enabled=True, invert=True),
-        _make_preset("p2", "预设二", enabled=True, contrast=2.0),
-        _make_preset("p3", "预设三", enabled=True, binarize_mode=OcrBinarizeMode.otsu),
-    ]
-    seq_3 = iter([_word_data("a!", 40.0), _word_data("Success", 86.0), _word_data("ShouldNotRun", 99.0)])
-    calls_3: list[int] = []
-
-    def runner_3(_img, lang, timeout=0):
-        calls_3.append(1)
-        return next(seq_3)
-
-    r3 = extract_ocr_layout_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=runner_3,
-        languages_fn=lambda: ["eng"],
-        presets=presets_3,
-        clock=clock,
-    )
-    assert len(calls_3) == 2
-    assert r3.ocr_text == "Success"
-    assert r3.meta.run_mode == OcrRunMode.preset_chain
-    assert r3.meta.matched_preset_id == "p2" and r3.meta.matched_preset_name == "预设二"
-    assert r3.meta.matched_rank == 2
-    assert r3.meta.early_stopped is True and r3.meta.fallback_to_original is False
-    assert [(a.preset_id, a.rank, a.accepted) for a in r3.meta.attempts] == [
-        ("p1", 1, False),
-        ("p2", 2, True),
-    ]
-
-    # 态 4：全部预设未达标 → 补跑原图 → 原图得分更高胜出
-    presets_2 = presets_3[:2]
-    seq_4 = iter([_word_data("weak", 55.0), _word_data("", -1), _word_data("BetterOrig", 72.0)])
-    r4 = extract_ocr_layout_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=lambda _img, lang, timeout=0: next(seq_4),
-        languages_fn=lambda: ["eng"],
-        presets=presets_2,
-        clock=clock,
-    )
-    assert r4.ocr_text == "BetterOrig"
-    assert r4.meta.run_mode == OcrRunMode.preset_chain
-    assert r4.meta.matched_preset_id is None and r4.meta.matched_preset_name == "默认原图"
-    assert r4.meta.matched_rank is None
-    assert r4.meta.early_stopped is False and r4.meta.fallback_to_original is True
-    assert [(a.preset_id, a.rank, a.accepted) for a in r4.meta.attempts] == [
-        ("p1", 1, False),
-        ("p2", 2, False),
-        (None, None, True),
-    ]
-
-    # 态 5：全部预设未达标 → 补跑原图 → 顺位 1 预设得分胜出（含同分保先序校验）
-    seq_5 = iter([_word_data("FirstWin", 70.0), _word_data("SameTie!", 70.0), _word_data("FirstWin", 70.0)])
-    r5 = extract_ocr_layout_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=lambda _img, lang, timeout=0: next(seq_5),
-        languages_fn=lambda: ["eng"],
-        presets=presets_2,
-        clock=clock,
-    )
-    assert r5.ocr_text == "FirstWin"
-    assert r5.meta.run_mode == OcrRunMode.preset_chain
-    assert r5.meta.matched_preset_id == "p1" and r5.meta.matched_preset_name == "预设一"
-    assert r5.meta.matched_rank == 1
-    assert r5.meta.early_stopped is False and r5.meta.fallback_to_original is True
-    assert [(a.preset_id, a.rank, a.accepted) for a in r5.meta.attempts] == [
-        ("p1", 1, True),
-        ("p2", 2, False),
-        (None, None, False),
-    ]
-
-    # 全部为空（含补跑原图）→ 显式抛 ocr_failed
-    with pytest.raises(LogicError) as all_empty:
-        extract_ocr_layout_with_meta(
-            img_bytes,
-            lang="eng",
-            runner_data=lambda _img, lang, timeout=0: _word_data("", -1),
-            languages_fn=lambda: ["eng"],
-            presets=presets_2,
-        )
-    assert all_empty.value.code == ErrorCode.ocr_failed
-
-
-def test_sequential_engine_rejects_over_limit_presets_and_propagates_hard_errors():
-    img_bytes = _png_bytes(Image.new("RGB", (80, 40), "white"))
-    four_enabled = [_make_preset(f"p{i}", f"预设{i}", enabled=True) for i in range(4)]
-
-    called = {"n": 0}
-
-    def never_called(_img, lang, timeout=0):
-        called["n"] += 1
-        return _word_data("OK", 95.0)
-
-    with pytest.raises(LogicError) as over:
-        extract_ocr_layout_with_meta(
-            img_bytes,
-            lang="eng",
-            runner_data=never_called,
-            languages_fn=lambda: ["eng"],
-            presets=four_enabled,
-        )
-    assert over.value.code == ErrorCode.invalid_request and called["n"] == 0
-
-    with pytest.raises(LogicError) as corrupt:
-        extract_ocr_layout_with_meta(
-            b"corrupt-bytes",
-            lang="eng",
-            runner_data=never_called,
-            languages_fn=lambda: ["eng"],
-        )
-    assert corrupt.value.code == ErrorCode.invalid_request and called["n"] == 0
-
-    presets_2 = four_enabled[:2]
-    # 执行器自己映射好的 LogicError 原样透传；其余意外异常一律 ocr_failed
-    for exc, expected_code in (
-        (LogicError(ErrorCode.timeout, "OCR 识别超时（超过 30 秒）"), ErrorCode.timeout),
-        (RuntimeError("boom"), ErrorCode.ocr_failed),
-    ):
-        attempts = {"n": 0}
-
-        def failing_runner(_img, lang, timeout=0, _exc=exc):
-            attempts["n"] += 1
-            raise _exc
-
-        with pytest.raises(LogicError) as hard:
-            extract_ocr_layout_with_meta(
-                img_bytes,
-                lang="eng",
-                runner_data=failing_runner,
-                languages_fn=lambda: ["eng"],
-                presets=presets_2,
-            )
-        assert hard.value.code == expected_code
-        assert attempts["n"] == 1  # 硬错误立即终止，绝不吞错继续下一预设或原图
-
-
-def test_preset_invert_preserves_original_rgb_color_sampling_and_coordinates(monkeypatch):
-    # 原图深底 #181e2c；预设 #1（反色+二值化）未达标，预设 #2（反色）达标
-    img = Image.new("RGB", (140, 60), (24, 30, 44))
-    ImageDraw.Draw(img).rectangle([20, 18, 90, 36], fill=(210, 215, 224))
-    img_bytes = _png_bytes(img)
-
-    presets = [
-        _make_preset("p1", "反色二值", enabled=True, invert=True, binarize_mode=OcrBinarizeMode.otsu),
-        _make_preset("p2", "深底反色", enabled=True, invert=True, contrast=1.6),
-    ]
-    seen_inputs: list[tuple[tuple[int, int], int]] = []
-    responses = iter([_word_data("x", 40.0), _word_data("Recovered", 92.0)])
-
-    def spy_runner(ocr_img: Image.Image, lang: str, timeout: int = 0) -> dict:
-        seen_inputs.append((ocr_img.size, int(ocr_img.getpixel((0, 0)))))
-        return next(responses)
-
-    color_calls = {"n": 0}
-    orig_sample = _ocr_layout.sample_ring_colors
-
-    def spy_sample(rgb_arr, bbox):
-        color_calls["n"] += 1
-        return orig_sample(rgb_arr, bbox)
-
-    monkeypatch.setattr(_ocr_layout, "sample_ring_colors", spy_sample)
-
-    res = extract_ocr_layout_with_meta(
-        img_bytes,
-        lang="eng",
-        runner_data=spy_runner,
-        languages_fn=lambda: ["eng"],
-        presets=presets,
-    )
-    expected_size = (140 * 2 + 2 * OCR_BORDER_PX, 60 * 2 + 2 * OCR_BORDER_PX)
-    # 两次尝试尺寸恒定且反色后四周留白均已重算为 255
-    assert seen_inputs == [(expected_size, 255), (expected_size, 255)]
-    # 仅对最终胜出结果采一次原图环形底色，且底色仍是原图深蓝 #181e2c（未受反色污染）
-    assert color_calls["n"] == 1
-    assert len(res.blocks) == 1
-    assert res.blocks[0].bbox == (12, 12, 60, 16)
-    assert res.blocks[0].bg_color == "#181e2c"
+    res = extract_ocr_layout_result(_png_bytes(img), recognize_fn=fake_recognize)
+    assert len(seen_peaks) == 2
+    assert seen_peaks[0] < 50 and seen_peaks[1] > 200  # 第二轮已自动拉伸对比度
+    assert res.ocr_text == "Dark Status"
+    assert res.blocks[0].bg_color == "#181e2c"  # 贴片仍采原图深底色，而非增强后底色
     assert res.blocks[0].fg_color == "#f8fafc"
 
 
-def test_live_tesseract_dark_low_contrast_sample_early_stops_and_preserves_orig_colors():
+def test_extract_ocr_layout_error_paths_and_alpha_compositing():
+    with pytest.raises(LogicError) as empty_err:
+        extract_ocr_layout(b"")
+    assert empty_err.value.code == ErrorCode.invalid_request
+
+    with pytest.raises(LogicError) as bad_err:
+        extract_ocr_layout(b"not-an-image")
+    assert bad_err.value.code == ErrorCode.invalid_request
+
+    # 透明底白字 RGBA 自动垫深底 #111827
+    rgba = Image.new("RGBA", (120, 40), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).rectangle([20, 10, 100, 28], fill=(245, 245, 245, 255))
+    res = extract_ocr_layout_result(
+        _png_bytes(rgba),
+        recognize_fn=lambda _rgb: [RapidOcrLine(20, 10, 100, 28, "WhiteOnAlpha", 0.95)],
+    )
+    assert res.blocks[0].bg_color == "#111827" and res.blocks[0].fg_color == "#f8fafc"
+
+    # 两轮均空 → 显式 ocr_failed
+    white_png = _png_bytes(Image.new("RGB", (40, 20), "white"))
+    calls: list[int] = []
+    with pytest.raises(LogicError) as blank_err:
+        extract_ocr_layout(white_png, recognize_fn=lambda _rgb: (calls.append(1) or []))
+    assert blank_err.value.code == ErrorCode.ocr_failed
+    assert blank_err.value.message == "没有识别到文字"
+    assert len(calls) == 2
+
+
+def test_real_rapidocr_dark_low_contrast_sample_hits_without_presets():
     reason = fonts_missing()
     if reason:
         pytest.skip(reason)
-    clear_language_cache()
-    try:
-        installed = set(list_tesseract_languages())
-    except LogicError as exc:
-        pytest.skip(f"Tesseract 不可用: {exc.message}")
-    if not {"chi_sim", "chi_tra", "eng"}.issubset(installed):
-        pytest.skip("本机缺少默认 OCR 语言包")
-
     sample = dark_low_contrast_sample()
-    # 0 启用预设：默认原图在深底弱对比度图上识别失败
-    with pytest.raises(LogicError) as raw_err:
-        extract_ocr_layout_with_meta(sample.png)
-    assert raw_err.value.code == ErrorCode.ocr_failed
-
-    # 启用 3 套内置起步预设：顺位 2（低对比灰字增强）命中早停、坐标对齐、原图深底采色准确
-    starter_presets = [
-        OcrPreprocessPreset(id=f"starter-{t.key}", name=t.suggested_name, enabled=True, **t.params.model_dump())
-        for t in OCR_PREPROCESS_STARTER_TEMPLATES
-    ]
-    layout_res = extract_ocr_layout_with_meta(sample.png, presets=starter_presets)
-    assert layout_res.meta.run_mode == OcrRunMode.preset_chain
-    assert layout_res.meta.early_stopped is True
-    assert layout_res.meta.fallback_to_original is False
-    assert layout_res.meta.matched_rank == 2
-    assert len(layout_res.meta.attempts) == 2
-    assert layout_res.blocks and text_similar(layout_res.blocks[0].lines[0].text, sample.lines[0].text)
-    assert bbox_close(layout_res.blocks[0].lines[0].bbox, sample.lines[0].bbox)
-    assert layout_res.blocks[0].bg_color == "#181e2c"
-    assert layout_res.blocks[0].fg_color == "#f8fafc"
-
-    text_res = extract_ocr_text_with_meta(sample.png, presets=starter_presets)
-    assert text_res.text == layout_res.ocr_text
-    assert text_res.meta.matched_preset_id == layout_res.meta.matched_preset_id
-    assert text_res.meta.early_stopped is True
+    w, h, text, blocks = extract_ocr_layout(sample.png)
+    assert (w, h) == sample.size
+    assert len(blocks) == 1
+    assert text_similar(text, sample.lines[0].text)
+    assert blocks[0].bg_color == "#181e2c"
+    assert blocks[0].fg_color == "#f8fafc"

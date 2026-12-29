@@ -19,13 +19,13 @@ from _hotkey import (
     canonical_key,
     parse_hotkey_macos,
 )
+from _ocr import probe_ocr_engine
 from _paths import default_app_paths
 from _platform._common import (
     always_false,
     check_focus_and_self_guard,
     noop,
     play_beep as common_play_beep,
-    probe_ocr_capabilities,
 )
 from _platform._macos_api import (
     KCG_EVENT_FLAG_MASK_COMMAND,
@@ -186,7 +186,7 @@ class MacOSPlatformAdapter:
         listener_factory: Callable[..., object] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         temp_dir: Path | None = None,
-        ocr_languages: Callable[[], list[str]] | None = None,
+        ocr_probe: Callable[[], SetupCapability] | None = None,
     ) -> None:
         self._macos_api = macos_api
         self._mss_factory = mss_factory
@@ -195,7 +195,7 @@ class MacOSPlatformAdapter:
         if temp_dir is None:
             temp_dir = default_app_paths(os.environ, os_name="macos").temp_dir
         self._temp_dir = Path(temp_dir)
-        self._ocr_languages = ocr_languages
+        self._ocr_probe = probe_ocr_engine if ocr_probe is None else ocr_probe
         self._inject_lock = threading.Lock()
 
     def _api(self) -> MacOSSystemApi:
@@ -398,8 +398,8 @@ class MacOSPlatformAdapter:
                 required=True,
                 detail="pbcopy / pbpaste 就绪",
             ),
+            self._ocr_probe(),
         ]
-        caps.extend(probe_ocr_capabilities(self._ocr_languages, missing_prefix="tesseract 缺少"))
         return caps
 
     def play_beep(self, freq: float = 440, duration: float = 0.1, volume: float = 0.3) -> None:

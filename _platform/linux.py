@@ -29,13 +29,13 @@ from _linux.portal_dbus import (
     register_portal_host_app,
 )
 from _linux.uinput_device import open_uinput
+from _ocr import probe_ocr_engine
 from _platform._common import (
     always_false,
     check_focus_and_self_guard,
     noop,
     play_beep as common_play_beep,
     png_dimensions,
-    probe_ocr_capabilities,
 )
 from _platform.protocol import (
     FocusTarget,
@@ -124,7 +124,11 @@ def _portal_screenshot_sync(timeout_s: float = 15.0) -> ScreenCapture:
         width, height = png_dimensions(str(file_path))
     finally:
         file_path.unlink(missing_ok=True)
-    return ScreenCapture(png_bytes=png_bytes, virtual_rect=(0, 0, width, height))
+    return ScreenCapture(
+        virtual_rect=(0, 0, width, height),
+        pixel_size=(width, height),
+        png_bytes=png_bytes,
+    )
 
 
 class LinuxHotkeyRig:
@@ -170,7 +174,7 @@ class LinuxPlatformAdapter:
         janitor: ModifierJanitor | None = None,
         uinput_factory: Callable[[], object] | None = open_uinput,
         hotkey_manager_cls=HotkeyManager,
-        ocr_languages: Callable[[], list[str]] | None = None,
+        ocr_probe: Callable[[], SetupCapability] | None = None,
     ) -> None:
         self._env = os.environ if environ is None else environ
         self.session_type = (self._env.get("XDG_SESSION_TYPE") or "x11").strip().lower() or "x11"
@@ -192,7 +196,7 @@ class LinuxPlatformAdapter:
         self._guard = InjectGuard()
         self._paste_backend: LinuxPasteBackend | None = None
         self._hotkey_manager_cls = hotkey_manager_cls
-        self._ocr_languages = ocr_languages
+        self._ocr_probe = probe_ocr_engine if ocr_probe is None else ocr_probe
 
     def _ensure_janitor(self) -> ModifierJanitor:
         if self._janitor is not None:
@@ -236,8 +240,8 @@ class LinuxPlatformAdapter:
         if self.session_type != "wayland":
             return capture_screen_mss(self._mss_factory)
         shot = self._portal_capture_fn()
-        if not shot.png_bytes:
-            raise RuntimeError("Wayland Portal Screenshot 返回空 PNG")
+        if not shot.has_image:
+            raise RuntimeError("Wayland Portal Screenshot 返回空图像")
         return shot
 
     def current_focus(self) -> FocusTarget:
@@ -373,7 +377,7 @@ class LinuxPlatformAdapter:
                     detail="；".join(scan.conflicts) if scan.conflicts else ("；".join(scan.unread) if scan.unread else "未发现冲突"),
                 )
             )
-        caps.extend(probe_ocr_capabilities(self._ocr_languages, missing_prefix="缺少"))
+        caps.append(self._ocr_probe())
         return caps
 
     @staticmethod

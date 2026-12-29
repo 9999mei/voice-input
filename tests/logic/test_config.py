@@ -12,8 +12,6 @@ from _contracts import (
     AppConfigUpdate,
     ErrorCode,
     LogicError,
-    OcrBinarizeMode,
-    OcrPreprocessPreset,
 )
 
 
@@ -157,9 +155,9 @@ def test_ui_theme_and_audio_input_device_roundtrip_and_validation(tmp_path: Path
     path = tmp_path / "config.json"
     store = ConfigStore(path)
 
-    # 缺省默认亮色与跟随系统麦克风，且未创建磁盘文件
+    # 缺省默认跟随系统主题与系统默认麦克风，且未创建磁盘文件
     initial = config_view(store.load())
-    assert initial.ui_theme == "light"
+    assert initial.ui_theme == "system"
     assert initial.audio_input_device == ""
     assert not path.exists()
 
@@ -173,9 +171,10 @@ def test_ui_theme_and_audio_input_device_roundtrip_and_validation(tmp_path: Path
     disk = json.loads(path.read_text(encoding="utf-8"))
     assert disk["ui_theme"] == "dark" and disk["audio_input_device"] == "USB Condenser Mic"
 
-    # 允许传空串或纯空白切回「跟随系统默认」，不影响已保存的主题
-    reset = apply_config_update(store, AppConfigUpdate(audio_input_device=""))
-    assert reset.audio_input_device == "" and reset.ui_theme == "dark"
+    # 允许切回 light 与 system，及传空串或纯空白切回「跟随系统默认」
+    assert apply_config_update(store, AppConfigUpdate(ui_theme="light")).ui_theme == "light"
+    reset = apply_config_update(store, AppConfigUpdate(ui_theme="system", audio_input_device=""))
+    assert reset.audio_input_device == "" and reset.ui_theme == "system"
     reset_ws = apply_config_update(store, AppConfigUpdate(audio_input_device="   "))
     assert reset_ws.audio_input_device == ""
 
@@ -232,126 +231,33 @@ def test_read_log_max_lines_fail_open(tmp_path: Path):
     assert read_log_max_lines(non_dict) == DEFAULT_LOG_MAX_LINES
 
 
-def test_ocr_preprocess_presets_roundtrip_legacy_fallback_and_validation(tmp_path: Path):
-    import threading
-
+def test_legacy_ocr_preprocess_presets_on_disk_tolerated_but_hidden_and_rejected_on_write(tmp_path: Path):
     path = tmp_path / "config.json"
-    # 1. 旧盘缺 ocr_preprocess_presets 平滑读为 []，且只读起步模板不写入磁盘
-    path.write_text(json.dumps({"ollama_model": "qwen3.5:4b", "legacy_keep": "yes"}), encoding="utf-8")
-    store = ConfigStore(path)
-    initial = config_view(store.load())
-    assert initial.ocr_preprocess_presets == []
-    assert [t.key for t in initial.ocr_preprocess_starter_templates] == [
-        "dark_invert",
-        "low_contrast",
-        "strong_binary",
-    ]
-
-    # 2. 保存 4 条（3 启用 + 1 停用）、调序、更新并核对直接落盘内容与未知键保留
-    presets = [
-        OcrPreprocessPreset(
-            id="p1", name="深底终端", enabled=True, invert=True, contrast=1.65, brightness=1.05, sharpen=0.8
-        ),
-        OcrPreprocessPreset(
-            id="p2", name="灰字增强", enabled=True, invert=False, contrast=2.3, brightness=1.15, sharpen=1.6
-        ),
-        OcrPreprocessPreset(
-            id="p3",
-            name="字幕二值化",
-            enabled=True,
-            invert=False,
-            contrast=1.8,
-            brightness=1.0,
-            sharpen=1.0,
-            binarize_mode=OcrBinarizeMode.otsu,
-            threshold=142,
-        ),
-        OcrPreprocessPreset(
-            id="p4",
-            name="手动阈值",
-            enabled=False,
-            binarize_mode=OcrBinarizeMode.manual,
-            threshold=160,
-        ),
-    ]
-    saved = apply_config_update(store, AppConfigUpdate(ocr_preprocess_presets=presets))
-    assert [p.id for p in saved.ocr_preprocess_presets] == ["p1", "p2", "p3", "p4"]
-    assert sum(1 for p in saved.ocr_preprocess_presets if p.enabled) == 3
-
-    disk = json.loads(path.read_text(encoding="utf-8"))
-    assert disk["legacy_keep"] == "yes"
-    assert "ocr_preprocess_starter_templates" not in disk
-    assert [item["id"] for item in disk["ocr_preprocess_presets"]] == ["p1", "p2", "p3", "p4"]
-    assert disk["ocr_preprocess_presets"][2]["binarize_mode"] == "otsu"
-
-    # 调序与停用/清空往返
-    reordered = [presets[2], presets[0].model_copy(update={"enabled": False})]
-    updated = apply_config_update(store, AppConfigUpdate(ocr_preprocess_presets=reordered))
-    assert [(p.id, p.enabled) for p in updated.ocr_preprocess_presets] == [("p3", True), ("p1", False)]
-
-    # 3. 绕过模型构造的非法写同样在 _normalized_update 显式拦截为 LogicError(invalid_request)
-    raw_four_enabled = AppConfigUpdate.model_construct(
-        ocr_preprocess_presets=[
-            OcrPreprocessPreset(id=f"e{i}", name=f"P{i}", enabled=True) for i in range(4)
-        ]
-    )
-    with pytest.raises(LogicError) as too_many:
-        apply_config_update(store, raw_four_enabled)
-    assert too_many.value.code == ErrorCode.invalid_request and "最多同时启用 3" in too_many.value.message
-
-    raw_dup_id = AppConfigUpdate.model_construct(
-        ocr_preprocess_presets=[
-            OcrPreprocessPreset(id="same", name="A", enabled=True),
-            OcrPreprocessPreset(id="same", name="B", enabled=False),
-        ]
-    )
-    with pytest.raises(LogicError) as dup_err:
-        apply_config_update(store, raw_dup_id)
-    assert dup_err.value.code == ErrorCode.invalid_request and "不能重复" in dup_err.value.message
-
-    # 4. 磁盘损坏（含 4 条启用或越界参数）读取显式抛 config_io
-    bad_disk = tmp_path / "bad_presets.json"
-    bad_disk.write_text(
+    path.write_text(
         json.dumps(
             {
+                "ollama_model": "qwen3.5:4b",
                 "ocr_preprocess_presets": [
-                    {"id": f"b{i}", "name": f"B{i}", "enabled": True} for i in range(4)
-                ]
+                    {"id": "old-1", "name": "旧预设", "enabled": True, "contrast": 2.0}
+                ],
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(LogicError) as disk_err:
-        ConfigStore(bad_disk).load()
-    assert disk_err.value.code == ErrorCode.config_io
+    store = ConfigStore(path)
+    # 1. 老盘残存旧 ocr_preprocess_presets 不影响正常读取与视图输出，且不暴露给前端
+    view = config_view(store.load())
+    dumped = view.model_dump()
+    assert "ocr_preprocess_presets" not in dumped
+    assert "ocr_preprocess_starter_templates" not in dumped
+    assert view.ui_theme == "system"
 
-    # 5. 并发更新预设与其他配置字段互不覆盖
-    left = ConfigStore(path)
-    right = ConfigStore(path)
-    barrier = threading.Barrier(2)
-    errors: list[BaseException] = []
+    # 2. 更新模型严格拒绝写入已删除的 ocr_preprocess_presets
+    with pytest.raises(ValidationError):
+        AppConfigUpdate.model_validate({"ocr_preprocess_presets": []})
 
-    def write_presets() -> None:
-        try:
-            barrier.wait()
-            apply_config_update(left, AppConfigUpdate(ocr_preprocess_presets=[presets[0]]))
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    def write_keywords() -> None:
-        try:
-            barrier.wait()
-            apply_config_update(right, AppConfigUpdate(custom_keywords=["ConcurrentKW"]))
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    t1 = threading.Thread(target=write_presets)
-    t2 = threading.Thread(target=write_keywords)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    assert errors == []
-    final_disk = json.loads(path.read_text(encoding="utf-8"))
-    assert [p["id"] for p in final_disk["ocr_preprocess_presets"]] == ["p1"]
-    assert final_disk["custom_keywords"] == ["ConcurrentKW"]
+    # 3. 写入合法字段不破坏旧盘未知键（extra="allow" 保留）
+    apply_config_update(store, AppConfigUpdate(ui_theme="dark"))
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert disk["ui_theme"] == "dark"
+    assert disk["ocr_preprocess_presets"][0]["id"] == "old-1"

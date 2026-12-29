@@ -21,7 +21,7 @@ from typing import Any, Literal, Protocol
 from _contracts import DEFAULT_TRANSLATE_LANG_PAIR, ErrorCode, OcrTextBlock
 from _desktop.api import api_error_code, api_error_reason
 from _desktop.status import PlatformStatus
-from _platform.protocol import ScreenCapture, crop_png_region
+from _platform.protocol import ScreenCapture, crop_capture_region
 
 RectTuple = tuple[int, int, int, int]
 AnnotateStyle = tuple[str, str]
@@ -70,7 +70,7 @@ class AnnotatorHandle(Protocol):
 
 
 OpenSelector = Callable[
-    [bytes, RectTuple | None, str, Callable[[RectTuple], None], Callable[[], None]],
+    [ScreenCapture, RectTuple | None, str, Callable[[RectTuple], None], Callable[[], None]],
     SelectorHandle,
 ]
 
@@ -346,8 +346,8 @@ class CaptureFlow:
             if not self._is_current(gen):
                 return
             shot = self.capture_screen()
-            if not shot.png_bytes:
-                raise RuntimeError("全屏截图 PNG 为空")
+            if not shot.has_image:
+                raise RuntimeError("全屏截图为空")
         except Exception as exc:
             msg = api_error_reason(exc)
             print(f"[capture] 全屏抓屏失败: {msg}", flush=True)
@@ -415,7 +415,7 @@ class CaptureFlow:
             cropped_png: bytes | None = None
             try:
                 try:
-                    cropped_png = crop_png_region(shot.png_bytes, ref_rect, rect)
+                    cropped_png = crop_capture_region(shot, ref_rect, rect)
                 except Exception as exc:
                     msg = api_error_reason(exc)
                     print(f"[capture] 选区裁切失败: {msg}", flush=True)
@@ -459,7 +459,7 @@ class CaptureFlow:
 
         try:
             selector = self.open_selector(
-                shot.png_bytes,
+                shot,
                 ref_rect,
                 mode_label,
                 _on_selected,

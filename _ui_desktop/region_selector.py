@@ -37,7 +37,7 @@ class RedCrosshairSelector(QWidget):
 
     def __init__(
         self,
-        frozen_png: bytes,
+        frozen_capture: object,
         virtual_geometry: tuple[int, int, int, int] | None = None,
         mode_label: str = "截屏翻译",
         on_selected: Callable[[tuple[int, int, int, int]], None] | None = None,
@@ -45,7 +45,7 @@ class RedCrosshairSelector(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._frozen_image: QImage = theme.decode_opaque_png(frozen_png, label="frozen_png")
+        self._frozen_image: QImage = theme.decode_capture_image(frozen_capture, label="frozen_capture")
         self.mode_label: str = mode_label or "截屏翻译"
         self._on_selected = on_selected
         self._on_cancelled = on_cancelled
