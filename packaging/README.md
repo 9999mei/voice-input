@@ -51,8 +51,8 @@ Bundles RapidOCR (`PP-OCRv6` ONNX models), ONNX Runtime, CTranslate2, and Senten
 - **Dry-run build (no Release published)**: Trigger **Actions → Release → Run workflow (`workflow_dispatch`)** to build all 3 platforms and download the `release-bundle` artifact (including `SHA256SUMS.txt`).
 - **Publish Release**: Push a tag matching `v<_version.APP_VERSION>`, e.g.:
   ```bash
-  git tag v3.5.0
-  git push origin v3.5.0
+  git tag v3.5.1
+  git push origin v3.5.1
   ```
 
 ---
