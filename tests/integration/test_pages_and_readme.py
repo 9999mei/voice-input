@@ -785,6 +785,7 @@ def test_bilingual_readme_links_hotkeys_downloads_and_license() -> None:
     control_text = LINUX_CONTROL.read_text(encoding="utf-8")
     for dep in ("libxcb-cursor0", "libxkbcommon-x11-0", "gir1.2-gtk-3.0", "python3-dbus"):
         assert dep in control_text
+    assert "tesseract-ocr" not in control_text
 
     specs = (
         (

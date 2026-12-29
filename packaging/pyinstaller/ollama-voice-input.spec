@@ -42,18 +42,34 @@ datas: list[tuple[str, str]] = [
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [
     "app",
+    "_ocr",
+    "_ocr_layout",
+    "_nmt",
     "_v3.setup_worker",
     "_platform.child_guard",
     "_platform.certs",
     "_platform._certs_crypto",
     "_platform._certs_openssl",
+    "_platform.theme",
     "_window.__main__",
     "_window.pywebview_host",
     "python_multipart",
     "PySide6.QtDBus",
 ]
 
-for _pkg in ("webview", "uvicorn", "av", "cryptography"):
+for _pkg in (
+    "webview",
+    "uvicorn",
+    "av",
+    "cryptography",
+    "rapidocr",
+    "onnxruntime",
+    "ctranslate2",
+    "sentencepiece",
+    "cv2",
+    "shapely",
+    "pyclipper",
+):
     _d, _b, _h = collect_all(_pkg)
     datas += _d
     binaries += _b

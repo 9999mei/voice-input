@@ -47,10 +47,10 @@
 ## ✨ 五大核心特性
 
 - 🗣️ **全局流式语音输入（`Ctrl+Alt+Z`）** — 任意应用中按住说话，屏幕底部居中一体字幕 HUD 实时呈现稳定字与流式尾字；松开后交由本地 `qwen3.5:4b` 只纠错不扩写并自动输入原焦点窗口，支持自定义热词与连按排队。
-- 📸 **截屏原位翻译（`Ctrl+Alt+X`）** — 全屏红色十字框选任意区域，按行识别原文位置与格式，本地整段翻译后以采样底色半透明贴片精准排回原位；框下迷你菜单一键复制译文或原文，支持简体、繁体与英文。
+- 📸 **截屏原位翻译（`Ctrl+Alt+X`）** — 全屏红色十字框选内存直切任意区域，内置离线常驻 **RapidOCR（PP-OCRv6）** 按行识别位置与格式，经本地轻量 **CTranslate2 INT8 NMT**（与 `qwen3.5:4b` 解耦）准秒级整段翻译后以采样底色半透明贴片精准排回原位；框下迷你菜单一键复制译文或原文，支持简体、繁体与英文。
 - 🖍️ **截屏画笔标注（`Ctrl+Alt+A`）** — 框选冻结画面后直接进行**矩形、箭头、自由画笔、文字、马赛克** 5 种标注，提供 **6 色色板 × 3 档粗细**；采用 **309px 纯矢量图标主条** + **34px 纯圆点二级样式条**零抖动定位，按 `Enter` 自动复制原分辨率 PNG 到剪贴板并关闭。
-- 🔎 **纯 OCR 原位识别（`Ctrl+Alt+O`）& 重复输入（`Ctrl+Alt+R`）** — `Ctrl+Alt+O` 复用红十字框选与原位浮窗，跳过 LLM 秒级提取屏幕文字；`Ctrl+Alt+R` 将上一次识别结果立即重发到当前焦点窗口。
-- 🖥️ **双向自动翻译工作台 & 局域网手机语音** — 内置中⇄英自动判向、停止输入 **1 秒防抖自动翻译**、`⇄` 手动锁定方向与长文本分段翻译；同局域网手机扫码打开本地 HTTPS 录音页录入电脑；一个应用统一看护 Ollama、ASR 与本地服务端并在设置页一键装齐全部模型。
+- 🔎 **纯 OCR 原位识别（`Ctrl+Alt+O`）& 重复输入（`Ctrl+Alt+R`）** — `Ctrl+Alt+O` 复用红十字框选与原位浮窗，内置 RapidOCR 零外部依赖秒级提取屏幕文字；`Ctrl+Alt+R` 将上一次识别结果立即重发到当前焦点窗口。
+- 🖥️ **双向自动翻译工作台 & 局域网手机语音** — 内置中⇄英自动判向、停止输入 **1 秒防抖自动翻译**、`⇄` 手动锁定方向与长文本分段翻译；主窗口默认 **跟随系统深浅色主题**（支持浅色/深色/跟随系统三态切换，原生标题栏同步无白闪）；同局域网手机扫码打开本地 HTTPS 录音页录入电脑；一个应用统一看护 Ollama、ASR 与本地服务端并在设置页一键装齐全部模型。
 
 ---
 
@@ -99,13 +99,14 @@
 
 ### 首次运行：一键装齐本地运行环境与模型
 
-启动后打开主窗口 **「模型与热键设置」**，点击 **「一键装齐」** 依次自动完成 5 步（失败停在当前步骤可重试，全部装在用户数据目录，无需管理员权限、不污染系统 Python）：
+启动后打开主窗口 **「模型与热键设置」**，点击 **「一键装齐」** 依次自动完成 6 步（失败停在当前步骤可重试，全部装在用户数据目录，无需管理员权限、不污染系统 Python）：
 
-1. 下载并校验官方 Ollama `0.40.16` 发行包
-2. 等待本应用自带 Ollama 启动（独立端口 `17947`，不与用户自装 Ollama 的 `11434` 冲突）
-3. 拉取本地纠错与翻译模型 `qwen3.5:4b`
-4. 安装独立 Python 语音识别运行环境（按硬件自动匹配 CUDA / Apple MPS / CPU，CUDA 版约 7 GB）
-5. 下载 `Qwen3-ASR-1.7B` 识别权重
+1. 下载并校验本地轻量截屏翻译模型（Argos OPUS-MT `en_zh` / `zh_en`，CC-BY 4.0，用于 `Ctrl+Alt+X` 准秒级本地图译）
+2. 下载并校验官方 Ollama `0.40.16` 发行包
+3. 等待本应用自带 Ollama 启动（独立端口 `17947`，不与用户自装 Ollama 的 `11434` 冲突）
+4. 拉取本地纠错与长文本翻译模型 `qwen3.5:4b`
+5. 安装独立 Python 语音识别运行环境（按硬件自动匹配 CUDA / Apple MPS / CPU，CUDA 版约 7 GB）
+6. 下载 `Qwen3-ASR-1.7B` 识别权重
 
 设置页自带 **「开机自启」** 开关（默认开启，后台托盘启动 `daemon.py --background`）：Linux 写入 `~/.config/autostart/ollama-voice-input.desktop`、Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`、macOS 写入 `~/Library/LaunchAgents`。
 
@@ -126,13 +127,12 @@ python3 -m venv --system-site-packages .venv
 <details>
 <summary>🐧 Linux 系统依赖与快捷键权限说明（与 .deb 依赖保持一致）</summary>
 
-Debian / Ubuntu 源码运行需安装以下系统包（对齐 [`packaging/linux/control.in`](packaging/linux/control.in)）：
+Debian / Ubuntu 源码运行需安装以下系统包（对齐 [`packaging/linux/control.in`](packaging/linux/control.in)，本地 OCR 已通过 RapidOCR 内置，无需外装系统 OCR 工具）：
 
 ```bash
 sudo apt install -y \
   python3-venv python3-gi python3-dbus gir1.2-webkit2-4.1 gir1.2-gtk-3.0 \
   libxcb-cursor0 libxkbcommon-x11-0 \
-  tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng \
   xclip xdotool libportaudio2 zstd
 ```
 

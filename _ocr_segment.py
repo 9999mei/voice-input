@@ -43,7 +43,7 @@ _BULLET_RE = re.compile(r"^(?:[-*+•·◦▪‣●○■□–—]|\(?\d{1,3}[.
 
 @dataclass(frozen=True)
 class LineSpan:
-    """一条可见行（同一 Tesseract 行内按大间距分列后的一段），坐标为原图像素。"""
+    """一条可见行（同一 OCR 行内按大间距分列后的一段），坐标为原图像素。"""
 
     x0: int
     y0: int

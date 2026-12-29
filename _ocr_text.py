@@ -16,7 +16,7 @@ from _contracts import ErrorCode, LogicError, OcrTextLine
 # 中日韩统一表意文字（含扩展 A）、中日韩标点与全角字符：接缝两侧有它时不加空格，OCR 文本里它们之间的空白去掉
 _CJK_CHAR_CLASS = "\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef"
 _CJK_RE = re.compile(f"[{_CJK_CHAR_CLASS}]")
-# 紧挨中日韩字的半角标点（Tesseract 在中文行里常认成半角并在两侧补空格，如「權重 , 並」）：它与中日韩字之间的空白也去掉
+# 紧挨中日韩字的半角标点（OCR 在中文行里有时认成半角并在两侧补空格，如「權重 , 並」）：它与中日韩字之间的空白也去掉
 _ASCII_PUNCT_CLASS = re.escape(",.:;!?")
 _CJK_SPACE_RE = re.compile(
     rf"(?<=[{_CJK_CHAR_CLASS}])\s+(?=[{_CJK_CHAR_CLASS}{_ASCII_PUNCT_CLASS}])"

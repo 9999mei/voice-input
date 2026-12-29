@@ -20,20 +20,28 @@ OWN_REPO_SLUGS = frozenset({"voice-input", "ollama-voice-input"})
 # 全仓允许引用的第三方上游仓库（须显式具名，新增上游依赖需同步登记）
 ALLOWED_THIRD_PARTY_GITHUB_REPOS = frozenset(
     {
+        "argosopentech/argos-translate",
         "astral-sh/uv",
         "bobotig/python-mss",
-        "danbloomberg/leptonica",
+        "fonttools/pyclipper",
+        "google/sentencepiece",
         "gvalkov/python-evdev",
         "handy-computer/transcribe.cpp",
+        "helsinki-nlp/opus-mt",
         "kludex/python-multipart",
         "lincolnloop/python-qrcode",
+        "microsoft/onnxruntime",
         "moses-palmer/pynput",
         "ollama/ollama",
+        "omry/omegaconf",
+        "opencv/opencv-python",
+        "opennmt/ctranslate2",
+        "paddlepaddle/paddleocr",
         "pyav-org/pyav",
         "python-xlib/python-xlib",
         "qwenlm/qwen3-asr",
-        "tesseract-ocr/tessdata_fast",
-        "tesseract-ocr/tesseract",
+        "rapidai/rapidocr",
+        "shapely/shapely",
     }
 )
 ALLOWED_THIRD_PARTY_PAGES_OWNERS = frozenset({"k2-fsa"})

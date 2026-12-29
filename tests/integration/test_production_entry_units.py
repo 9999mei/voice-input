@@ -81,7 +81,10 @@ def test_daemon_entry_is_thin():
         "on_retry_server=lambda: supervisor.retry(\"server\")",
         'elif action == "stop":',
         "supervisor.stop_component(component)",
-        "on_config_changed=sync_autostart",
+        "sync_desktop_config(",
+        "sync_theme=main_window.sync_theme",
+        "get_theme=lambda: config.load().ui_theme",
+        "on_config_changed=sync_config",
         "ensure_portal_app_entry(paths, os.environ)",
         "supervisor.stop(",
         "CaptureFlow",
@@ -361,3 +364,30 @@ def test_fresh_interpreter_imports_have_no_circular_import():
             timeout=30,
         )
         assert proc.returncode == 0, f"全新解释器导入 {mod!r} 失败（退出码 {proc.returncode}）：{proc.stderr}"
+
+
+def test_sync_desktop_config_isolates_autostart_error_from_theme_sync(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from _contracts import ErrorCode
+    from _desktop.desktop_integration import sync_desktop_config
+    from _paths import AppPaths
+
+    paths = AppPaths.for_roots(config_root=tmp_path / "c", data_root=tmp_path / "d", runtime_dir=tmp_path / "r")
+    errors: list[tuple[ErrorCode, str]] = []
+    synced: list[str] = []
+
+    class _FailAutostart:
+        def configure_autostart(self, *, enabled: bool, command: list[str]) -> None:
+            del enabled, command
+            raise OSError("permission denied")
+
+    sync_desktop_config(
+        lambda: SimpleNamespace(autostart_enabled=True, ui_theme="dark"),
+        _FailAutostart(),  # type: ignore[arg-type]
+        paths,
+        sync_theme=synced.append,
+        on_error=lambda code, msg: errors.append((code, msg)),
+    )
+    assert errors and errors[0][0] == ErrorCode.config_io and "开机自启" in errors[0][1]
+    assert synced == ["dark"]

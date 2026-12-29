@@ -47,10 +47,10 @@ Hold hotkey to speak → `Qwen3-ASR 1.7B` streaming recognition → local `qwen3
 ## ✨ Five Core Capabilities
 
 - 🗣️ **Global Streaming Voice Typing (`Ctrl+Alt+Z`)** — Hold the hotkey in any application to dictate. A docked bottom subtitle HUD streams stable text and live trailing hypotheses via `Qwen3-ASR 1.7B`; on release, local `qwen3.5:4b` corrects typos without expanding meaning and types straight into the active window, with custom hotwords and rapid-fire queuing.
-- 📸 **In-Place Screenshot Translation (`Ctrl+Alt+X`)** — Drag a full-screen red crosshair over any region to detect line layout, translate the passage locally, and overlay translucent background-matched patches right back in place, with a mini bar to copy translation or source text (Simplified Chinese, Traditional Chinese, and English).
+- 📸 **In-Place Screenshot Translation (`Ctrl+Alt+X`)** — Drag a full-screen red crosshair with zero-copy region capture, detect line layout via built-in offline **RapidOCR (PP-OCRv6)**, translate locally in sub-second latency with **CTranslate2 INT8 NMT** (decoupled from `qwen3.5:4b`), and overlay translucent background-matched patches right back in place, with a mini bar to copy translation or source text (Simplified Chinese, Traditional Chinese, and English).
 - 🖍️ **Screenshot Brush Annotation (`Ctrl+Alt+A`)** — Annotate frozen screenshots with **5 tools (Rectangle, Arrow, Freehand Brush, Text, Mosaic)**, **6 colors**, and **3 stroke/block sizes**. Features a **309px pure-vector icon primary toolbar** and a **34px pure-dot secondary style bar** with zero-jitter anchoring; press `Enter` to copy full-resolution PNG to the clipboard and close.
-- 🔎 **Pure In-Place OCR (`Ctrl+Alt+O`) & Repeat Input (`Ctrl+Alt+R`)** — `Ctrl+Alt+O` reuses the red crosshair selector and skips the LLM for instant in-place text extraction; `Ctrl+Alt+R` immediately re-types the last recognized utterance into the focused window.
-- 🖥️ **Bidirectional Auto-Translate Workbench & LAN Mobile Voice** — Built-in ZH⇄EN auto-direction detection with **1s debounce auto-translate**, manual `⇄` direction lock, and chunked long-text translation; scan a QR code on your LAN phone for local HTTPS dictation; one app supervises Ollama, ASR, and the local server with one-click setup inside Settings.
+- 🔎 **Pure In-Place OCR (`Ctrl+Alt+O`) & Repeat Input (`Ctrl+Alt+R`)** — `Ctrl+Alt+O` reuses the red crosshair selector with built-in RapidOCR (no external OCR binary needed) for instant in-place text extraction; `Ctrl+Alt+R` immediately re-types the last recognized utterance into the focused window.
+- 🖥️ **Bidirectional Auto-Translate Workbench & LAN Mobile Voice** — Built-in ZH⇄EN auto-direction detection with **1s debounce auto-translate**, manual `⇄` direction lock, and chunked long-text translation; main window defaults to **following OS light/dark theme** (System / Light / Dark with native dark titlebar and zero white flash); scan a QR code on your LAN phone for local HTTPS dictation; one app supervises Ollama, ASR, and the local server with one-click setup inside Settings.
 
 ---
 
@@ -99,13 +99,14 @@ Open-source releases are not commercially code-signed or Apple-notarized yet. Al
 
 ### First Run: One-Click Local Runtime & Model Setup
 
-Open **Models & Hotkeys** in the main window and click **One-Click Setup** to run all 5 steps automatically (resumable on failure; everything installs inside the user data directory with no admin privileges and no changes to system Python):
+Open **Models & Hotkeys** in the main window and click **One-Click Setup** to run all 6 steps automatically (resumable on failure; everything installs inside the user data directory with no admin privileges and no changes to system Python):
 
-1. Download and verify official Ollama `0.40.16` release archive
-2. Wait for the bundled Ollama server to start (dedicated port `17947`, never conflicts with system Ollama on `11434`)
-3. Pull `qwen3.5:4b` for local typo correction and translation
-4. Install an isolated Python ASR runtime (auto-selects CUDA / Apple MPS / CPU; CUDA build ~7 GB)
-5. Download `Qwen3-ASR-1.7B` weights
+1. Download and verify lightweight local screenshot translation models (Argos OPUS-MT `en_zh` / `zh_en`, CC-BY 4.0, powering fast offline `Ctrl+Alt+X` translation)
+2. Download and verify official Ollama `0.40.16` release archive
+3. Wait for the bundled Ollama server to start (dedicated port `17947`, never conflicts with system Ollama on `11434`)
+4. Pull `qwen3.5:4b` for local typo correction and long-text translation
+5. Install an isolated Python ASR runtime (auto-selects CUDA / Apple MPS / CPU; CUDA build ~7 GB)
+6. Download `Qwen3-ASR-1.7B` weights
 
 **Launch at Login** is enabled by default in Settings (`daemon.py --background`): `~/.config/autostart/ollama-voice-input.desktop` on Linux, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, and `~/Library/LaunchAgents` on macOS.
 
@@ -126,13 +127,12 @@ python3 -m venv --system-site-packages .venv
 <details>
 <summary>🐧 Linux System Dependencies & Hotkey Permissions (Aligned with .deb Control)</summary>
 
-On Debian / Ubuntu, install the system dependencies matching [`packaging/linux/control.in`](packaging/linux/control.in):
+On Debian / Ubuntu, install the system dependencies matching [`packaging/linux/control.in`](packaging/linux/control.in) (offline OCR is built in via RapidOCR — no external OCR package needed):
 
 ```bash
 sudo apt install -y \
   python3-venv python3-gi python3-dbus gir1.2-webkit2-4.1 gir1.2-gtk-3.0 \
   libxcb-cursor0 libxkbcommon-x11-0 \
-  tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng \
   xclip xdotool libportaudio2 zstd
 ```
 

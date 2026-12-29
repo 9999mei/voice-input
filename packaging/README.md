@@ -38,13 +38,14 @@ Requires Python 3.12, `pip install -r requirements.txt pyinstaller`, and Inno Se
 ```powershell
 pwsh -File packaging\windows\build.ps1
 ```
-Installs per-user into `%LOCALAPPDATA%\Programs\Ollama Voice Input` without administrator privileges.
+Bundles RapidOCR (`PP-OCRv6` ONNX models), ONNX Runtime, CTranslate2, and SentencePiece offline inside `_internal/` (no external OCR binary required), runs a spaced-path zero-network OCR + NMT smoke check, and installs per-user into `%LOCALAPPDATA%\Programs\Ollama Voice Input` without administrator privileges.
 
 ### macOS (`arm64` `.app` + `.dmg`)
 Requires Python 3.12 and `pip install -r requirements.txt pyinstaller`:
 ```bash
 bash packaging/macos/build.sh
 ```
+Bundles RapidOCR (`PP-OCRv6` ONNX models), ONNX Runtime, CTranslate2, and SentencePiece offline inside the `.app` bundle.
 
 ### Automated Three-Platform Release (GitHub Actions)
 - **Dry-run build (no Release published)**: Trigger **Actions → Release → Run workflow (`workflow_dispatch`)** to build all 3 platforms and download the `release-bundle` artifact (including `SHA256SUMS.txt`).

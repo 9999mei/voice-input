@@ -161,13 +161,13 @@ def test_build_deb_produces_lintian_clean_package_and_safe_maintainer_scripts(tm
         "libxcb-cursor0",
         "libxkbcommon-x11-0",
         "gir1.2-webkit2-4.1",
-        "tesseract-ocr",
         "xclip",
         "xdotool",
         "libportaudio2",
         "zstd",
     ):
         assert expected in info, f"control 缺少 {expected!r}\n{info}"
+    assert "tesseract-ocr" not in info, f"control 违规残留 tesseract-ocr 依赖\n{info}"
 
     # 4. dpkg-deb --contents 核对文件清单、权限与排除规则
     contents = subprocess.run(["dpkg-deb", "--contents", str(deb)], capture_output=True, text=True, check=True, timeout=30).stdout

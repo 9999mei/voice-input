@@ -35,6 +35,14 @@ if [[ ! -f "$APP_BUNDLE/Contents/Frameworks/_asr_runtime/runtimes/asr/server.py"
   exit 1
 fi
 
+for model_file in PP-OCRv6_det_small.onnx PP-OCRv6_rec_small.onnx; do
+  if [[ ! -f "$APP_BUNDLE/Contents/Frameworks/rapidocr/models/${model_file}" \
+     && ! -f "$APP_BUNDLE/Contents/Resources/rapidocr/models/${model_file}" ]]; then
+    echo "ERROR: missing bundled RapidOCR model ${model_file} inside bundle: $APP_BUNDLE" >&2
+    exit 1
+  fi
+done
+
 DMG_STAGE="$ROOT/build/dmg-stage"
 rm -rf "$DMG_STAGE"
 trap 'rm -rf "$DMG_STAGE"' EXIT
