@@ -125,13 +125,20 @@ def main() -> None:
     single = SingleInstanceServer(socket_name(paths), on_show=main_window.show, on_quit=app.quit)  # quit 与托盘「退出」同一路径
     single.listen()
 
-    def sync_config_changes() -> None:  # 启动时与设置页改了配置（config_changed）时都按配置落地（自启 + 主窗主题）
+    def sync_config_changes() -> None:  # 启动时与设置页改了配置（config_changed）时都按配置落地（自启与主窗主题异常隔离）
         try:
             cfg = config.load()
+        except OSError as exc:
+            status.error(ErrorCode.config_io, f"读取配置失败：{exc}")
+            return
+        try:
             apply_autostart(platform, paths, cfg.autostart_enabled)
-            main_window.sync_theme(cfg.ui_theme)
         except OSError as exc:
             status.error(ErrorCode.config_io, f"开机自启设置失败：{exc}")
+        try:
+            main_window.sync_theme(cfg.ui_theme)
+        except Exception as exc:
+            print(f"[daemon] 同步主窗口主题失败：{exc}", file=sys.stderr, flush=True)
 
     sync_config_changes()
     if platform.os_name == "linux":

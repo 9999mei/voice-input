@@ -327,8 +327,8 @@ def install_nmt_package(
 
     dest = Path(dest_pair_dir)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    staging = dest.parent / f".{dest.name}.staging-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    backup = dest.parent / f".{dest.name}.old-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    staging = dest.parent / f".ovi-nmt-{dest.name}.staging-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    backup = dest.parent / f".ovi-nmt-{dest.name}.old-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
         staging.mkdir(parents=True, exist_ok=True)
         try:

@@ -557,6 +557,35 @@ def test_ocr_real_nmt_chain_single_direction_code_split_and_prevalidation_400(tm
     assert (res_txt.json()["source_lang"], res_txt.json()["target_lang"]) == ("zh", "en")
     assert res_txt.json()["text"] == "def compute(a, b):  # NMT(zh_en):计算整除结果\nreturn a // b"
 
+    # R5：仅注入 Ollama translate 而未显式注入 translate_ocr / translate_blocks 时，图译绝不隐式回退到 Ollama
+    ollama_hits: list[str] = []
+
+    def fail_ollama(req):
+        ollama_hits.append(req.text)
+        raise AssertionError("图译绝不允许回退到 Ollama translate")
+
+    rt_no_nmt_with_ollama = build_sandbox_runtime(
+        root=tmp_path / "ocr-no-fallback-ollama",
+        token=TEST_TOKEN,
+        ocr=fixture_ocr,
+        ocr_layout=fixture_ocr_layout,
+        translate=fail_ollama,
+        translate_ocr=None,
+        translate_blocks=None,
+    )
+    assert rt_no_nmt_with_ollama.translate_ocr is None
+    assert rt_no_nmt_with_ollama.translate_blocks is None
+    c_no_fb = local_client(create_app(rt_no_nmt_with_ollama))
+    for path in ("/api/v1/ocr-translate", "/api/v1/ocr-inplace"):
+        res_err = c_no_fb.post(
+            path,
+            data={"mode": "translate", "lang_pair": "zh-en"},
+            files={"image": ("t.png", "需要本地翻译".encode("utf-8"), "image/png")},
+            headers=local_headers(),
+        )
+        assert res_err.status_code == 503 and res_err.json()["error"] == "translate_failed", (path, res_err.text)
+    assert ollama_hits == []
+
     # OCR 能力未注入时，非法 mode / lang_pair / 旧单传 target_lang 仍先返 400
     rt_empty = build_sandbox_runtime(root=tmp_path / "no-ocr", token=TEST_TOKEN)
     c_empty = local_client(create_app(rt_empty))

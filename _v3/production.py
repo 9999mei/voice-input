@@ -187,6 +187,7 @@ def setup_task_actions(
     return {
         SetupTaskKind.nmt_download: nmt_download_action(
             models_dir=paths.nmt_models_dir,
+            bundled_models_dir=paths.bundled_nmt_models_dir,
             client_factory=release_client,
         ),
         SetupTaskKind.ollama_pull: lambda report: ollama_pull_action(

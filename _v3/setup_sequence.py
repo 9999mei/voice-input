@@ -186,8 +186,26 @@ class InstallSequence:
                     message="新增本地截屏翻译模型，点击「一键装齐」下载",
                 )
                 new_state, new_current = InstallAllState.idle, None
+        elif old_state == InstallAllState.running:
+            # 旧 5 步处于 running 时：先把未终态旧步骤归一化为 pending（防后续未跑步残留 running），
+            # Step 1 按盘面实况补齐并保持整体 running 交由恢复线程统一推进
+            normalized_old = [
+                step.model_copy(update={"state": InstallStepState.pending, "progress": None})
+                if step.state == InstallStepState.running
+                else step
+                for step in old_steps
+            ]
+            step1 = InstallStep(
+                kind=InstallStepKind.nmt_download,
+                state=InstallStepState.done if nmt_ok else InstallStepState.pending,
+                message="已具备" if nmt_ok else "",
+            )
+            old_steps = normalized_old
+            new_state, new_current = InstallAllState.running, (
+                old_current if nmt_ok else InstallStepKind.nmt_download
+            )
         else:
-            # failed / running：按盘面实况补齐 Step 1，保留原状态与 current（running 仍可平滑恢复）
+            # failed：按盘面实况补齐 Step 1，保留原失败状态与 current
             step1 = InstallStep(
                 kind=InstallStepKind.nmt_download,
                 state=InstallStepState.done if nmt_ok else InstallStepState.pending,
@@ -207,6 +225,9 @@ class InstallSequence:
             raw_text = self._file.read_text(encoding="utf-8")
         except FileNotFoundError:
             return idle_status()
+        except UnicodeDecodeError as exc:
+            print(f"[setup_sequence] 状态文件 {self._file} 非有效 UTF-8，已安全重置为 idle：{exc}", file=sys.stderr, flush=True)
+            return self._reset_corrupt_state()
         except OSError as exc:
             print(f"[setup_sequence] 无法读取 {self._file}，已安全回落 idle：{exc}", file=sys.stderr, flush=True)
             return idle_status()
@@ -257,8 +278,20 @@ class InstallSequence:
         if self._facts.invalidate_hardware_cache is not None:
             self._facts.invalidate_hardware_cache()
 
+    def _has_running_asr_runtime_worker(self) -> bool:
+        latest = self._tasks.latest(SetupTaskKind.asr_runtime_install)
+        return latest is not None and latest.state == SetupTaskState.running
+
+    def _recover_paused_asr_if_safe(self) -> None:
+        """若 ASR 处于升级暂停态且当前无运行中的 asr_runtime_install 替换 worker，则幂等发 retry 恢复 ASR。"""
+        if _is_upgrade_stopped(self._components.get(ComponentName.asr)) and not self._has_running_asr_runtime_worker():
+            self._publish_asr_command("retry")
+
     def _run(self) -> None:
         ran_asr_runtime = False
+        # 若恢复时 ASR 遗留升级暂停态且无运行中替换 worker，在进入耗时较长的 Step 1 nmt_download 前先恢复 ASR，绝不扩大停服窗口
+        if not self._already_done(InstallStepKind.nmt_download):
+            self._recover_paused_asr_if_safe()
         for kind in InstallStepKind:
             try:
                 if kind == InstallStepKind.asr_runtime_install:
@@ -272,8 +305,10 @@ class InstallSequence:
                 self._update_step(kind, state=InstallStepState.failed, message=f"{type(exc).__name__}: {exc}")
                 ok = False
             if not ok:
-                if kind == InstallStepKind.asr_download and _is_upgrade_stopped(self._components.get(ComponentName.asr)):
-                    self._publish_asr_command("retry")
+                # 任意非 asr_runtime_install 步骤失败退场时（含 Step 1 nmt_download 失败），若 ASR 遗留升级暂停态则幂等发 retry 恢复
+                # （asr_runtime_install 自身已在 _run_asr_runtime_step 内部统一发过单次 retry，避免重复下发）
+                if kind != InstallStepKind.asr_runtime_install:
+                    self._recover_paused_asr_if_safe()
                 self._finish(InstallAllState.failed, kind)
                 return
         self._restart_asr_after_sequence(ran_asr_runtime=ran_asr_runtime)

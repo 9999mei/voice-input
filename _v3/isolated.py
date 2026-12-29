@@ -29,6 +29,7 @@ from _v3.runtime import (
     Runtime,
     StreamingAsrProvider,
     TranscribeFn,
+    TranslateBlocksFn,
     assert_sandbox_path,
     build_sandbox_runtime,
 )
@@ -173,6 +174,7 @@ def compose_isolated_candidate(
     polish: Callable[[PolishRequest], PolishResponse] | None = None,
     translate: Callable[[TranslateRequest], TranslateResponse] | None = None,
     translate_ocr: Callable[[TranslateRequest], TranslateResponse] | None = None,
+    translate_blocks: TranslateBlocksFn | None = None,
     ocr: OcrFn | None = None,
     ocr_layout: OcrLayoutFn | None = None,
     ollama_base_url: str | None = None,
@@ -240,6 +242,7 @@ def compose_isolated_candidate(
         polish=polish,
         translate=translate,
         translate_ocr=translate_ocr,
+        translate_blocks=translate_blocks,
         ocr=ocr,
         ocr_layout=ocr_layout,
         stream_provider=stream_provider,

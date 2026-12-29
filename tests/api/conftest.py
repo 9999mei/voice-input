@@ -73,6 +73,7 @@ def runtime(tmp_path: Path):
         transcribe=fixture_transcribe,
         polish=polish,
         translate=translate,
+        translate_ocr=translate,
         ocr=fixture_ocr,
         ocr_layout=fixture_ocr_layout,
         stream_provider=FixtureAsrProvider(final_text="fixture-final"),

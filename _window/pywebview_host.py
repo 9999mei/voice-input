@@ -1,17 +1,19 @@
 """Windows / macOS 主窗口：pywebview（WebView2 / WKWebView）。
 
-零白闪与完整生命周期（B3）：
+零白闪与完整生命周期（B3 / R1 / R2）：
 - 创建窗口传 `hidden=True` 与与当前有效主题一致的 `background_color`；
 - Windows UI 线程同步设置 WinForms `BackColor`、WebView2 `DefaultBackgroundColor`、
   `DwmSetWindowAttribute(20→19)` 原生暗色标题栏及 `CoreWebView2.Profile.PreferredColorScheme`；
-- 严格区分 `core_ready` 与 `page_ready`：先绑证错（仅放行 127.0.0.1 且证书 DER 逐字节相同）、启用默认右键菜单、
-  绑定导航与子资源诊断，再发起导航；跟踪目标 `NavigationId` 的成功 `NavigationCompleted`（附超时兜底仅记诊断、
-  仍以匹配主题底色呈现不裸显白页）后才 `window.show()`；初始化期间缓存最后一次 `Show(route)` 就绪后消费；
+- 严格区分四个独立状态：`core_ready`、`target_nav_completed`（仅匹配目标 `127.0.0.1` 的 `NavigationStarting`
+  所记录的 `expected_nav_id`，绝不放行 `about:blank` 完成事件）、`frontend_ready`（前端 `__v3Navigate` 已挂载）、
+  `initial_revealed`（首显幂等）与 `user_hidden`（用户主动关闭隐藏态）；
+- 首帧超时兜底仅记诊断并在未隐藏/未退出的前提下按匹配底色显窗（`initial_revealed=True`），
+  **绝不伪造 `target_nav_completed` / `frontend_ready`，绝不丢弃排队中的 `pending_route`**；
 - 关闭即隐藏保活：拦截 `window.events.closing` 转为 `window.hide()`，仅 `Quit`/EOF/初始化失败时真正销毁；
 - 托盘重开免重载：`handle_show(route)` 先恢复最小化态再前置激活，已就绪 SPA 路由通过 `evaluate_js` 调
-  `window.__v3Navigate(route)` 切换面板，不重载整页；
+  `window.__v3Navigate(route)` 切换面板，若前端尚未挂载则短暂轮询就绪而不无脑 `load_url` 整页重载；
 - 主题实时跟随：`ui_theme=="system"` 时监听 Windows `SystemEvents.UserPreferenceChanged`（退场解绑防泄漏）
-  复读 `AppsUseLightTheme` 刷新 DWM 标题栏与底色，并响应 stdin `SetTheme` 指令；macOS 同步 `NSWindow.appearance`。
+  复读 `AppsUseLightTheme` 刷新 DWM 标题栏与底色，并响应 stdin `SetTheme` 指令；macOS 同步最新 `NSWindow.appearance`。
 """
 from __future__ import annotations
 
@@ -35,6 +37,8 @@ from _window.tls_policy import allow, load_cert_der
 _WINDOWS_ICON_FILENAME = "ollama-voice-input.ico"
 _SPA_ROUTES = frozenset({"/", "/setup", "/setup/"})
 DEFAULT_REVEAL_TIMEOUT_S = 1.5
+_DEFAULT_FRONTEND_RETRY_S = 0.05
+_MAX_FRONTEND_RETRIES = 20
 
 
 def _import_webview():
@@ -458,19 +462,16 @@ def _apply_macos_appearance(native_window, *, pref: UiTheme, effective: Effectiv
         print(f"[window] 设置 macOS NSWindow 外观失败：{exc}", file=sys.stderr, flush=True)
 
 
-def _navigate_spa_or_load(window, base_url: str, route: str) -> None:
-    """已就绪主窗切路由：SPA 路由优先经 JS 无刷新切面板，非 SPA 或未就绪回退 load_url。"""
-    next_url = _with_route(base_url, route)
-    if _is_spa_route(route):
-        eval_js = getattr(window, "evaluate_js", None)
-        if callable(eval_js):
-            try:
-                res = eval_js(_spa_navigate_js(route))
-                if res is not False:
-                    return
-            except Exception:
-                pass
-    window.load_url(next_url)
+def _try_spa_navigate_js(window, route: str) -> bool:
+    """尝试经 `window.__v3Navigate` 无刷新切 SPA 路由；返回 True 表示前端已就绪并消费，False 表示尚未挂载。"""
+    eval_js = getattr(window, "evaluate_js", None)
+    if not callable(eval_js):
+        return False
+    try:
+        res = eval_js(_spa_navigate_js(route))
+        return res is not False
+    except Exception:
+        return False
 
 
 def run(
@@ -492,6 +493,7 @@ def run(
     window_state_cls=None,
     appkit_mod=None,
     reveal_timeout_s: float = DEFAULT_REVEAL_TIMEOUT_S,
+    frontend_retry_s: float = _DEFAULT_FRONTEND_RETRY_S,
 ) -> int:
     webview = _import_webview() if webview_mod is None else webview_mod
     settings = getattr(webview, "settings", None)
@@ -515,6 +517,7 @@ def run(
             initial_bg=initial_bg,
             appkit_mod=appkit_mod,
             reveal_timeout_s=reveal_timeout_s,
+            frontend_retry_s=frontend_retry_s,
         )
 
     return _run_windows(
@@ -537,6 +540,7 @@ def run(
         system_events_cls=system_events_cls,
         window_state_cls=window_state_cls,
         reveal_timeout_s=reveal_timeout_s,
+        frontend_retry_s=frontend_retry_s,
     )
 
 
@@ -550,6 +554,7 @@ def _run_macos(
     initial_bg: str,
     appkit_mod,
     reveal_timeout_s: float,
+    frontend_retry_s: float,
 ) -> int:
     window = webview.create_window(
         args.title,
@@ -561,44 +566,107 @@ def _run_macos(
         background_color=initial_bg,
     )
     state_lock = threading.Lock()
-    page_ready = False
-    revealed = False
+    target_nav_completed = False
+    frontend_ready = False
+    initial_revealed = False
+    user_hidden = False
     allow_close = False
+    current_pref: UiTheme = initial_pref
+    current_effective: EffectiveTheme = initial_effective
     pending_route: str | None = None
     reveal_timer: threading.Timer | None = None
+    frontend_timer: threading.Timer | None = None
+    frontend_retries = 0
 
-    def _cancel_timer() -> None:
-        nonlocal reveal_timer
+    def _cancel_timers_locked() -> None:
+        nonlocal reveal_timer, frontend_timer
         if reveal_timer is not None:
             reveal_timer.cancel()
             reveal_timer = None
+        if frontend_timer is not None:
+            frontend_timer.cancel()
+            frontend_timer = None
 
-    def _reveal() -> None:
-        nonlocal revealed
+    def _apply_current_theme() -> None:
         with state_lock:
-            if allow_close:
+            pref = current_pref
+            eff = current_effective
+        _apply_macos_appearance(getattr(window, "native", None), pref=pref, effective=eff, appkit_mod=appkit_mod)
+
+    def _reveal_initial() -> None:
+        nonlocal initial_revealed, reveal_timer
+        with state_lock:
+            if allow_close or initial_revealed or user_hidden:
                 return
-            _cancel_timer()
-            revealed = True
-        _apply_macos_appearance(getattr(window, "native", None), pref=initial_pref, effective=initial_effective, appkit_mod=appkit_mod)
+            initial_revealed = True
+            if reveal_timer is not None:
+                reveal_timer.cancel()
+                reveal_timer = None
+        _apply_current_theme()
         window.show()
 
+    def _schedule_frontend_retry_locked() -> None:
+        nonlocal frontend_timer, frontend_retries
+        if allow_close or frontend_timer is not None or frontend_retries >= _MAX_FRONTEND_RETRIES:
+            return
+        if frontend_retry_s <= 0:
+            return
+        frontend_retries += 1
+        frontend_timer = threading.Timer(frontend_retry_s, _retry_pending_route)
+        frontend_timer.daemon = True
+        frontend_timer.start()
+
+    def _consume_pending_route() -> None:
+        nonlocal frontend_ready, pending_route, frontend_retries
+        with state_lock:
+            if allow_close or not target_nav_completed or pending_route is None:
+                return
+            route = pending_route
+        if _is_spa_route(route):
+            if _try_spa_navigate_js(window, route):
+                with state_lock:
+                    frontend_ready = True
+                    frontend_retries = 0
+                    if pending_route == route:
+                        pending_route = None
+                return
+            # 前端尚未挂载 __v3Navigate：保留 pending_route 定时重试，绝不无脑 load_url 整页重载
+            with state_lock:
+                _schedule_frontend_retry_locked()
+            return
+        with state_lock:
+            if pending_route == route:
+                pending_route = None
+        window.load_url(_with_route(args.url, route))
+
+    def _retry_pending_route() -> None:
+        nonlocal frontend_timer
+        with state_lock:
+            frontend_timer = None
+        _consume_pending_route()
+
     def _on_loaded(*_ev) -> None:
-        nonlocal page_ready, pending_route
+        nonlocal target_nav_completed, reveal_timer
         with state_lock:
             if allow_close:
                 return
-            page_ready = True
-            queued = pending_route
-            pending_route = None
-        if queued is not None:
-            _navigate_spa_or_load(window, args.url, queued)
-        _reveal()
+            target_nav_completed = True
+            if reveal_timer is not None:
+                reveal_timer.cancel()
+                reveal_timer = None
+            should_reveal = not initial_revealed and not user_hidden
+        _apply_current_theme()
+        _consume_pending_route()
+        if should_reveal:
+            _reveal_initial()
 
     def _on_closing(*_ev) -> bool:
+        nonlocal user_hidden, initial_revealed
         with state_lock:
             if allow_close:
                 return True
+            user_hidden = True
+            initial_revealed = True
         hide_fn = getattr(window, "hide", None)
         if callable(hide_fn):
             hide_fn()
@@ -612,24 +680,45 @@ def _run_macos(
             events.closing += _on_closing
 
     def handle_show(route: str) -> None:
-        nonlocal pending_route
+        nonlocal pending_route, user_hidden, initial_revealed, frontend_retries
         with state_lock:
             if allow_close:
                 return
-            if not page_ready:
-                pending_route = route
-                return
+            user_hidden = False
+            pending_route = route
+            frontend_retries = 0
+            nav_done = target_nav_completed
+            already_shown = initial_revealed
+            if nav_done:
+                initial_revealed = True
+        if not nav_done:
+            if already_shown:
+                restore_fn = getattr(window, "restore", None)
+                if callable(restore_fn):
+                    try:
+                        restore_fn()
+                    except Exception:
+                        pass
+                window.show()
+            return
         restore_fn = getattr(window, "restore", None)
         if callable(restore_fn):
             try:
                 restore_fn()
             except Exception:
                 pass
-        _navigate_spa_or_load(window, args.url, route)
+        _apply_current_theme()
+        _consume_pending_route()
         window.show()
 
     def handle_theme(pref: UiTheme, effective: EffectiveTheme) -> None:
-        _apply_macos_appearance(getattr(window, "native", None), pref=pref, effective=effective, appkit_mod=appkit_mod)
+        nonlocal current_pref, current_effective
+        with state_lock:
+            if allow_close:
+                return
+            current_pref = pref
+            current_effective = effective
+        _apply_current_theme()
         eval_js = getattr(window, "evaluate_js", None)
         if callable(eval_js):
             try:
@@ -641,24 +730,22 @@ def _run_macos(
         nonlocal allow_close
         with state_lock:
             allow_close = True
-            _cancel_timer()
+            _cancel_timers_locked()
         window.destroy()
 
     def _on_reveal_timeout() -> None:
-        nonlocal page_ready
         with state_lock:
-            if revealed or allow_close:
+            if initial_revealed or user_hidden or allow_close:
                 return
-            page_ready = True
         print("[window] macOS 首帧加载超时，已按匹配主题底色呈现窗口", file=sys.stderr, flush=True)
-        _reveal()
+        _reveal_initial()
 
     def started_non_win() -> None:
         nonlocal reveal_timer
-        _apply_macos_appearance(getattr(window, "native", None), pref=initial_pref, effective=initial_effective, appkit_mod=appkit_mod)
+        _apply_current_theme()
         if reveal_timeout_s > 0:
             with state_lock:
-                if not page_ready and not allow_close:
+                if not target_nav_completed and not initial_revealed and not user_hidden and not allow_close:
                     reveal_timer = threading.Timer(reveal_timeout_s, _on_reveal_timeout)
                     reveal_timer.daemon = True
                     reveal_timer.start()
@@ -668,9 +755,11 @@ def _run_macos(
             daemon=True,
         ).start()
 
-    webview.start(started_non_win)
-    with state_lock:
-        _cancel_timer()
+    try:
+        webview.start(started_non_win)
+    finally:
+        with state_lock:
+            _cancel_timers_locked()
     return 0
 
 
@@ -695,6 +784,7 @@ def _run_windows(
     system_events_cls,
     window_state_cls,
     reveal_timeout_s: float,
+    frontend_retry_s: float,
 ) -> int:
     set_aumid(APP_USER_MODEL_ID)
     ico_path = Path(resources_dir) / _WINDOWS_ICON_FILENAME
@@ -711,10 +801,12 @@ def _run_windows(
 
     state_lock = threading.Lock()
     pending_url = args.url
-    pending_route_after_ready: str | None = None
+    pending_route: str | None = None
     core_ready = False
-    page_ready = False
-    revealed = False
+    target_nav_completed = False
+    frontend_ready = False
+    initial_revealed = False
+    user_hidden = False
     allow_close = False
     attached = False
     cert_bound = False
@@ -724,15 +816,20 @@ def _run_windows(
     current_effective: EffectiveTheme = initial_effective
     expected_nav_id: object | None = None
     reveal_timer: threading.Timer | None = None
+    frontend_timer: threading.Timer | None = None
+    frontend_retries = 0
     wv_ref: list[object] = [None]
     core_ref: list[object] = [None]
     sys_events_binding: list[tuple[object, object] | None] = [None]
 
-    def _cancel_reveal_timer_locked() -> None:
-        nonlocal reveal_timer
+    def _cancel_timers_locked() -> None:
+        nonlocal reveal_timer, frontend_timer
         if reveal_timer is not None:
             reveal_timer.cancel()
             reveal_timer = None
+        if frontend_timer is not None:
+            frontend_timer.cancel()
+            frontend_timer = None
 
     def _unbind_system_events() -> None:
         binding = sys_events_binding[0]
@@ -753,7 +850,7 @@ def _run_windows(
             init_failed = True
             allow_close = True
             exit_code = 1
-            _cancel_reveal_timer_locked()
+            _cancel_timers_locked()
         _unbind_system_events()
         print(f"[window] {message}", file=sys.stderr, flush=True)
         try:
@@ -777,55 +874,101 @@ def _run_windows(
             preferred_color_scheme_cls=preferred_color_scheme_cls,
         )
 
-    def _reveal_window_on_ui() -> None:
-        nonlocal revealed
+    def _reveal_initial_on_ui() -> None:
+        nonlocal initial_revealed, reveal_timer
         with state_lock:
-            if init_failed or allow_close:
+            if init_failed or allow_close or initial_revealed or user_hidden:
                 return
-            _cancel_reveal_timer_locked()
-            revealed = True
+            initial_revealed = True
+            if reveal_timer is not None:
+                reveal_timer.cancel()
+                reveal_timer = None
+        _apply_current_theme_on_ui()
         native_form = getattr(window, "native", None)
         _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls)
+
+    def _schedule_frontend_retry_locked() -> None:
+        nonlocal frontend_timer, frontend_retries
+        if init_failed or allow_close or frontend_timer is not None or frontend_retries >= _MAX_FRONTEND_RETRIES:
+            return
+        if frontend_retry_s <= 0:
+            return
+        frontend_retries += 1
+        frontend_timer = threading.Timer(frontend_retry_s, _retry_pending_route)
+        frontend_timer.daemon = True
+        frontend_timer.start()
+
+    def _consume_pending_route() -> None:
+        nonlocal frontend_ready, pending_route, frontend_retries
+        with state_lock:
+            if init_failed or allow_close or not target_nav_completed or pending_route is None:
+                return
+            route = pending_route
+        if _is_spa_route(route):
+            if _try_spa_navigate_js(window, route):
+                with state_lock:
+                    frontend_ready = True
+                    frontend_retries = 0
+                    if pending_route == route:
+                        pending_route = None
+                return
+            # 前端暂未挂 __v3Navigate：保留 pending_route 定时重试，绝不无脑 load_url 整页重载
+            with state_lock:
+                _schedule_frontend_retry_locked()
+            return
+        with state_lock:
+            if pending_route == route:
+                pending_route = None
+        window.load_url(_with_route(args.url, route))
+
+    def _retry_pending_route() -> None:
+        nonlocal frontend_timer
+        with state_lock:
+            frontend_timer = None
+        _consume_pending_route()
 
     def _on_nav_starting(event) -> None:
         nonlocal expected_nav_id
         uri = str(getattr(event, "Uri", "") or "")
         parts = urlsplit(uri)
-        if (parts.hostname or "").lower() == "127.0.0.1":
+        # 仅锁定本机目标导航（排除 about:blank 等空白页导航）
+        if parts.scheme == "https" and (parts.hostname or "").lower() == "127.0.0.1":
             nav_id = getattr(event, "NavigationId", None)
-            with state_lock:
-                if not page_ready:
-                    expected_nav_id = nav_id
+            if nav_id is not None:
+                with state_lock:
+                    if not target_nav_completed:
+                        expected_nav_id = nav_id
 
     def _on_nav_completed(is_success: bool, nav_id: object) -> None:
-        nonlocal page_ready, pending_route_after_ready
+        nonlocal target_nav_completed, reveal_timer
         with state_lock:
-            if init_failed or allow_close or page_ready:
+            if init_failed or allow_close or target_nav_completed:
                 return
             if not is_success:
                 return
-            if expected_nav_id is not None and nav_id is not None and nav_id != expected_nav_id:
+            # 严格校验 expected_nav_id 非空且相等，绝不放行 about:blank 完成事件
+            if expected_nav_id is None or nav_id is None or nav_id != expected_nav_id:
                 return
-            page_ready = True
-            queued_route = pending_route_after_ready
-            pending_route_after_ready = None
-            _cancel_reveal_timer_locked()
-        if queued_route is not None:
-            _navigate_spa_or_load(window, args.url, queued_route)
-        _reveal_window_on_ui()
+            target_nav_completed = True
+            if reveal_timer is not None:
+                reveal_timer.cancel()
+                reveal_timer = None
+            should_reveal = not initial_revealed and not user_hidden
+        _consume_pending_route()
+        if should_reveal:
+            _reveal_initial_on_ui()
 
     def _on_reveal_timeout() -> None:
-        nonlocal page_ready
+        # 超时只做两件事：记诊断 + 在未隐藏/未退出时按匹配底色显窗；绝不伪造 target_nav_completed/frontend_ready，绝不丢 pending_route
         with state_lock:
-            if revealed or init_failed or allow_close:
+            if initial_revealed or user_hidden or init_failed or allow_close:
                 return
-            page_ready = True
         print("[window] WebView2 首帧等待超时，已按匹配主题底色呈现窗口", file=sys.stderr, flush=True)
         native_form = getattr(window, "native", None)
         if native_form is not None and not _is_disposed(native_form):
-            _invoke_on_ui(native_form, _reveal_window_on_ui, dotnet_action_cls)
+            _invoke_on_ui(native_form, _reveal_initial_on_ui, dotnet_action_cls)
         else:
-            _reveal_window_on_ui()
+            _reveal_initial_on_ui()
 
     def _on_user_pref_changed(_sender, _event) -> None:
         nonlocal current_effective
@@ -880,7 +1023,7 @@ def _run_windows(
                 return
             core_ready = True
             target_url = pending_url
-            if reveal_timeout_s > 0 and not page_ready and reveal_timer is None:
+            if reveal_timeout_s > 0 and not target_nav_completed and not initial_revealed and reveal_timer is None:
                 reveal_timer = threading.Timer(reveal_timeout_s, _on_reveal_timeout)
                 reveal_timer.daemon = True
                 reveal_timer.start()
@@ -939,13 +1082,27 @@ def _run_windows(
         _invoke_on_ui(native_form, _attach_on_ui, dotnet_action_cls)
 
     def _on_closing(*_event_args) -> bool:
+        nonlocal user_hidden, initial_revealed
         with state_lock:
             if allow_close or init_failed:
                 return True
+            user_hidden = True
+            initial_revealed = True
         hide_fn = getattr(window, "hide", None)
         if callable(hide_fn):
             hide_fn()
         return False
+
+    def _restore_window_on_ui() -> None:
+        native_form = getattr(window, "native", None)
+        if native_form is not None and not _is_disposed(native_form):
+            _invoke_on_ui(
+                native_form,
+                lambda: _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls),
+                dotnet_action_cls,
+            )
+        else:
+            window.show()
 
     events = getattr(window, "events", None)
     if events is not None:
@@ -957,27 +1114,27 @@ def _run_windows(
             closing += _on_closing
 
     def handle_show(route: str) -> None:
-        nonlocal pending_url, pending_route_after_ready
+        nonlocal pending_url, pending_route, user_hidden, initial_revealed, frontend_retries
         next_url = _with_route(args.url, route)
         with state_lock:
             if init_failed or allow_close:
                 return
+            user_hidden = False
             pending_url = next_url
             if not core_ready:
                 return
-            if not page_ready:
-                pending_route_after_ready = route
-                return
-        native_form = getattr(window, "native", None)
-        if native_form is not None and not _is_disposed(native_form):
-            _invoke_on_ui(
-                native_form,
-                lambda: _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls),
-                dotnet_action_cls,
-            )
-        else:
-            window.show()
-        _navigate_spa_or_load(window, args.url, route)
+            pending_route = route
+            frontend_retries = 0
+            nav_done = target_nav_completed
+            already_shown = initial_revealed
+            if nav_done:
+                initial_revealed = True
+        if not nav_done:
+            if already_shown:
+                _restore_window_on_ui()
+            return
+        _restore_window_on_ui()
+        _consume_pending_route()
 
     def handle_theme(pref: UiTheme, effective: EffectiveTheme) -> None:
         nonlocal current_pref, current_effective
@@ -1000,7 +1157,7 @@ def _run_windows(
         nonlocal allow_close
         with state_lock:
             allow_close = True
-            _cancel_reveal_timer_locked()
+            _cancel_timers_locked()
         _unbind_system_events()
         window.destroy()
 
@@ -1017,7 +1174,7 @@ def _run_windows(
         webview.start(started_win, **start_kwargs)
     finally:
         with state_lock:
-            _cancel_reveal_timer_locked()
+            _cancel_timers_locked()
         _unbind_system_events()
     return exit_code
 

@@ -509,15 +509,51 @@ def test_legacy_five_step_install_all_migration_and_corrupt_file_recovery(tmp_pa
     tasks_r.finish(SetupTaskKind.asr_download, SetupTaskState.succeeded, "完成")
     assert _settled(seq_r).state == InstallAllState.done
 
-    # 6) 坏 JSON / 结构损坏 → 安全重置为 6 步 idle，绝不崩溃
-    for name, payload in (("bad-json", "{broken"), ("bad-root", "[]"), ("bad-steps", '{"state":"idle","steps":[]}')):
+    # 6) 坏 JSON / 结构损坏 / 截断非 UTF-8 字节（R4）→ 安全重置为 6 步 idle，绝不崩溃
+    for name, payload in (
+        ("bad-json", b"{broken"),
+        ("bad-root", b"[]"),
+        ("bad-steps", b'{"state":"idle","steps":[]}'),
+        ("bad-utf8", b"\xff\xfe\x80\xc3"),
+    ):
         f_bad = tmp_path / name / "install_all.json"
         f_bad.parent.mkdir()
-        f_bad.write_text(payload, encoding="utf-8")
+        f_bad.write_bytes(payload)
         seq_b = _sequence(tmp_path / name, FakeTasks(), Facts(nmt=False), registry)
         st_b = seq_b.status()
         assert st_b.state == InstallAllState.idle and len(st_b.steps) == 6
         assert len(json.loads(f_bad.read_text(encoding="utf-8"))["steps"]) == 6
+
+    # 7) R3：旧 5 步 running/asr_download + ASR 处于 UPGRADE_STOP_REASON 停服态 + nmt=False 且 Step 1 nmt_download 失败：
+    #    - 必须发 retry 恢复 ASR（绝不因 NMT 失败让 ASR 停服挂死）
+    #    - 迁移归一化旧 running 步，最终无任何步骤残留 running！
+    f_r3 = tmp_path / "r3-running-paused" / "install_all.json"
+    f_r3.parent.mkdir()
+    f_r3.write_text(
+        _legacy_five_step_payload("running", "asr_download", ["skipped", "done", "done", "done", "running"]),
+        encoding="utf-8",
+    )
+    reg_r3, tasks_r3, ev_r3 = ComponentRegistry(), FakeTasks(), EventBus()
+    _report_states(reg_r3, asr="stopped", asr_pid=None, asr_reason=UPGRADE_STOP_REASON)
+    cmds_r3: list[tuple[str, str]] = []
+    ev_r3.subscribe(lambda e: cmds_r3.append((e.action, e.component.value)) if hasattr(e, "action") else None)
+    seq_r3 = InstallSequence(
+        tasks=tasks_r3,
+        facts=Facts(nmt=False, ollama=True, model=True, runtime=True, weights=False).build(),
+        components=reg_r3,
+        events=ev_r3,
+        state_file=f_r3,
+        poll_s=0.01,
+    )
+    _wait_until(lambda: tasks_r3.started == [SetupTaskKind.nmt_download])
+    # 在 Step 1 开始下载前已先发 retry 恢复被暂停的 ASR
+    assert ("retry", "asr") in cmds_r3
+    tasks_r3.finish(SetupTaskKind.nmt_download, SetupTaskState.failed, "网络断开")
+    st_r3 = _settled(seq_r3)
+    assert st_r3.state == InstallAllState.failed and st_r3.current == InstallStepKind.nmt_download
+    assert st_r3.steps[0].state == S.failed
+    assert all(step.state != S.running for step in st_r3.steps), st_r3.steps
+    assert ("retry", "asr") in cmds_r3
 
 
 def test_nmt_download_route_and_action_sha256_zip_install(tmp_path):
@@ -641,3 +677,41 @@ def test_nmt_download_route_and_action_sha256_zip_install(tmp_path):
     with pytest.raises(LogicError, match="sha256"):
         bad_action(lambda _p: None)
     assert not (bad_dir / "en_zh").exists()
+
+    # R6：nmt_download_cleanup 严格白名单，绝不误删无关隐藏文件或目录
+    from _v3.setup_actions import nmt_download_cleanup
+
+    clean_dir = tmp_path / "nmt-clean-check"
+    clean_dir.mkdir()
+    (clean_dir / ".ovi-nmt-en_zh.download").write_bytes(b"tmp")
+    (clean_dir / ".ovi-nmt-zh_en.staging-1234-abcdef01").mkdir()
+    (clean_dir / ".ovi-nmt-en_zh.old-5678-01234567").mkdir()
+    keep_files = (
+        clean_dir / ".downloads",
+        clean_dir / ".manual.old-backup",
+        clean_dir / ".ovi-nmt-fr_de.download",
+    )
+    for kf in keep_files:
+        kf.write_text("user-data", encoding="utf-8")
+    keep_dir = clean_dir / ".foo.staging-personal"
+    keep_dir.mkdir()
+    (keep_dir / "note.txt").write_text("keep", encoding="utf-8")
+    nmt_download_cleanup(clean_dir)
+    assert not (clean_dir / ".ovi-nmt-en_zh.download").exists()
+    assert not (clean_dir / ".ovi-nmt-zh_en.staging-1234-abcdef01").exists()
+    assert not (clean_dir / ".ovi-nmt-en_zh.old-5678-01234567").exists()
+    for kf in keep_files:
+        assert kf.is_file()
+    assert (keep_dir / "note.txt").is_file()
+
+    # 小清理 3：预置目录 bundled_models_dir 已齐全时，nmt_download_action 不发起任何网络下载
+    def fail_transport(_req: httpx.Request) -> httpx.Response:
+        raise AssertionError("预置模型已齐全时不得重复下载")
+
+    bundled_skip = nmt_download_action(
+        models_dir=tmp_path / "empty-user-nmt",
+        bundled_models_dir=models_dir,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(fail_transport)),
+        specs=specs,
+    )
+    assert "已就绪" in bundled_skip(lambda _p: None)

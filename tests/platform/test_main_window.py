@@ -47,6 +47,8 @@ def test_stdin_commands_show_theme_quit_and_eof():
         '{"cmd": "show", "route": "//evil"}',
         '{"cmd": "theme", "theme": "sepia", "effective": "dark"}',
         '{"cmd": "theme", "theme": "dark", "effective": "system"}',
+        '{"cmd": "theme", "theme": ["dark"], "effective": "dark"}',
+        '{"cmd": "theme", "theme": "dark", "effective": {"v": "dark"}}',
         "[1]",
         '{"cmd": "reboot"}',
     ):
@@ -495,6 +497,9 @@ def test_pywebview_windows_defers_navigation_binds_cert_first_and_sets_icon_and_
         assert len(core.WebResourceResponseReceived.handlers) == 1
 
         # 导航与子资源响应诊断：成功与非本机静默；失败写 stderr 且剥离 #fragment
+        core.NavigationStarting.handlers[0](
+            core, type("NavStart", (), {"Uri": "https://127.0.0.1:17945/setup", "NavigationId": 1})()
+        )
         nav_h = core.NavigationCompleted.handlers[0]
         nav_h(core, type("NavOk", (), {"IsSuccess": True, "WebErrorStatus": "Unknown", "NavigationId": 1})())
         nav_h(core, type("NavFail", (), {"IsSuccess": False, "WebErrorStatus": "ConnectionAborted", "NavigationId": 2})())
@@ -1333,3 +1338,141 @@ def test_pywebview_macos_and_webkit_gtk_b3_theme_hide_keepalive_and_spa_nav(tmp_
     assert any('__v3Navigate("/setup")' in s for s in js_calls)
     assert any('__v3ApplyTheme("light", "light")' in s for s in js_calls)
     assert "present" in win_ops and "destroy" in win_ops
+
+
+def test_pywebview_r1_r2_races_blank_nav_timeout_pending_route_frontend_not_ready_and_macos_theme(tmp_path, capsys):
+    """R1 + R2 竞态回归：
+    - R1①：Windows about:blank 先触发 NavigationCompleted（expected_nav_id=None）绝不提前显窗；
+    - R1②：初始化期收到 /setup + 超时显窗 + 后续目标导航完成仍消费 /setup 且不伪造就绪、不整页重载；
+    - R1③：目标导航完成但前端暂未挂 __v3Navigate（evaluate_js 返回 False）绝不无脑 load_url，挂载后重试生效；
+    - R2：① macOS 超时首显后用户关闭隐藏，延迟 loaded 绝不再弹出；② loaded 始终应用最新 SetTheme，不回退 initial_pref。
+    """
+    import argparse
+    import queue
+    import types
+
+    cert_path, _der, _pem = _write_fake_cert(tmp_path)
+
+    # ---------------- R1① + R1② + R1③ (Windows) ----------------
+    timeline: list[tuple] = []
+    wv = _FakeWebView2Control(timeline, initial_core=None)
+    form = _FakeWinForm(wv, timeline, invoke_required=False, handle=9911)
+    core = _FakeCoreWebView2(timeline)
+    q: queue.Queue[str] = queue.Queue()
+
+    class _Stream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_start_win(win: _FakePyWebViewWindow, started_cb) -> None:
+        win.events.before_show.fire(win)
+        started_cb()
+        wv.CoreWebView2 = core
+        wv.CoreWebView2InitializationCompleted.fire(wv, type("E", (), {"IsSuccess": True})())
+
+        # R1①：about:blank 触发 NavigationStarting + NavigationCompleted → expected_nav_id 仍为 None，绝不提前显窗
+        core.NavigationStarting.handlers[0](core, type("S", (), {"Uri": "about:blank", "NavigationId": 1})())
+        core.NavigationCompleted.handlers[0](core, type("N", (), {"IsSuccess": True, "NavigationId": 1})())
+        assert win.hidden is True
+
+        # R1②：初始化期收到 Show("/setup")，然后等待超时兜底显窗
+        q.put('{"cmd": "show", "route": "/setup"}\n')
+        _wait_until(lambda: not win.hidden, timeout_s=2.0)
+        assert not any(ev[0] == "load_url" for ev in timeline)
+        assert win.eval_scripts == []  # 超时未伪造 target_nav_completed，未提前调 evaluate_js
+
+        # R1③：目标导航完成时前端暂未挂载 __v3Navigate（evaluate_js 返回 False）→ 绝不无脑 load_url 整页重载
+        win._eval_result = False
+        core.NavigationStarting.handlers[0](core, type("S", (), {"Uri": "https://127.0.0.1:17945/", "NavigationId": 11})())
+        core.NavigationCompleted.handlers[0](core, type("N", (), {"IsSuccess": True, "NavigationId": 11})())
+        assert any('__v3Navigate("/setup")' in s for s in win.eval_scripts)
+        assert not any(ev[0] == "load_url" for ev in timeline)
+        # 随后前端挂载 __v3Navigate（evaluate_js 改为返回 True）→ 定时重试消费 pending_route="/setup"，全程零 load_url
+        before_count = len(win.eval_scripts)
+        win._eval_result = True
+        _wait_until(lambda: len(win.eval_scripts) > before_count, timeout_s=2.0)
+        assert '__v3Navigate("/setup")' in win.eval_scripts[-1]
+        assert not any(ev[0] == "load_url" for ev in timeline)
+
+        q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed, timeout_s=2.0)
+
+    mod_win = _FakePyWebViewModule(lambda: form, timeline, on_start_win)
+    rc_win = pywebview_host.run(
+        argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path), theme="dark"),
+        webview_mod=mod_win,
+        platform="win32",
+        resources_dir=tmp_path,
+        stdin=_Stream(),
+        set_aumid=lambda _a: True,
+        apply_titlebar=lambda _h, **_kw: True,
+        theme_resolver=lambda pref: "dark" if pref == "dark" else "light",
+        cert_action_cls=_FakeCertAction,
+        drawing_color_cls=_FakeDrawingColor,
+        preferred_color_scheme_cls=_FakePreferredColorScheme,
+        window_state_cls=_FakeFormWindowState,
+        reveal_timeout_s=0.05,
+        frontend_retry_s=0.02,
+    )
+    assert rc_win == 0
+    assert "首帧等待超时" in capsys.readouterr().err
+
+    # ---------------- R2① + R2② (macOS) ----------------
+    appearances: list[object] = []
+
+    class _NSWin:
+        def setAppearance_(self, val) -> None:
+            appearances.append(val)
+
+    fake_appkit = types.SimpleNamespace(
+        NSAppearance=types.SimpleNamespace(appearanceNamed_=lambda name: f"APP:{name}")
+    )
+    mac_tl: list[tuple] = []
+    mac_q: queue.Queue[str] = queue.Queue()
+
+    class _MacQ:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = mac_q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_start_mac(win: _FakePyWebViewWindow, started_cb) -> None:
+        started_cb()
+        # 等待超时首显
+        _wait_until(lambda: not win.hidden, timeout_s=2.0)
+        # 用户在 loaded 到达前切亮色主题，并点击关闭隐藏窗口
+        mac_q.put('{"cmd": "theme", "theme": "light", "effective": "light"}\n')
+        _wait_until(lambda: appearances and appearances[-1] == "APP:NSAppearanceNameAqua", timeout_s=2.0)
+        assert win.events.closing.fire(win) == [False] and win.hidden is True
+        shows_before_loaded = sum(1 for ev in mac_tl if ev == ("show",))
+        # 延迟 loaded 到达：1) 绝不再次弹出已关闭隐藏的窗口；2) 必须保持最新 Aqua 主题，绝不回退 DarkAqua！
+        win.events.loaded.fire(win)
+        assert win.hidden is True
+        assert sum(1 for ev in mac_tl if ev == ("show",)) == shows_before_loaded
+        assert appearances[-1] == "APP:NSAppearanceNameAqua"
+        mac_q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed, timeout_s=2.0)
+
+    mod_mac = _FakePyWebViewModule(lambda: _NSWin(), mac_tl, on_start_mac)
+    rc_mac = pywebview_host.run(
+        argparse.Namespace(title=APP_DISPLAY_NAME, url="https://127.0.0.1:17945/", cert=str(cert_path), theme="dark"),
+        webview_mod=mod_mac,
+        platform="darwin",
+        resources_dir=tmp_path,
+        stdin=_MacQ(),
+        theme_resolver=lambda pref: "dark" if pref == "dark" else "light",
+        appkit_mod=fake_appkit,
+        reveal_timeout_s=0.05,
+        frontend_retry_s=0.02,
+    )
+    assert rc_mac == 0

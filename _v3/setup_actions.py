@@ -451,27 +451,43 @@ def asr_download_action(
     return download
 
 
+_NMT_ALLOWED_PAIRS = frozenset(spec.pair for spec in NMT_MODEL_MANIFEST)
+_NMT_TEMP_NAME_RE = re.compile(
+    r"^\.ovi-nmt-(?P<pair>[a-z]{2}_[a-z]{2})\.(?:download|(?:staging|old)-\d+-[0-9a-f]{8})$"
+)
+
+
 def nmt_download_cleanup(models_dir: Path) -> None:
-    """清理 NMT 模型下载残留临时文件与半成品解压目录（不碰已安装就绪的 en_zh / zh_en）。"""
+    """仅清理本任务在 models_dir 内产生的 NMT 临时文件与半成品目录（严格白名单匹配固定 pair 与命名模板，绝不误删无关隐藏文件）。"""
     if not models_dir.is_dir():
         return
     for item in models_dir.iterdir():
-        name = item.name
-        if name.startswith(".") and (".download" in name or ".staging-" in name or ".old-" in name):
+        match = _NMT_TEMP_NAME_RE.match(item.name)
+        if match is not None and match.group("pair") in _NMT_ALLOWED_PAIRS:
             _remove_existing_path(item)
 
 
 def nmt_download_action(
     *,
     models_dir: Path,
+    bundled_models_dir: Path | None = None,
     client_factory: Callable[[], httpx.Client],
     specs: Sequence[NmtModelSpec] = NMT_MODEL_MANIFEST,
 ) -> SetupAction:
-    """串行下载并 SHA256 校验安装官方 Argos `en_zh` + `zh_en` 轻量截屏翻译模型（跳过 stanza）。"""
+    """串行下载并 SHA256 校验安装官方 Argos `en_zh` + `zh_en` 轻量截屏翻译模型（跳过 stanza；复用预置目录探测不重复下载）。"""
+    search_dirs: tuple[Path, ...] = (
+        (models_dir, bundled_models_dir) if bundled_models_dir is not None else (models_dir,)
+    )
 
     def download(report: ProgressFn) -> str:
         models_dir.mkdir(parents=True, exist_ok=True)
-        pending = [spec for spec in specs if validate_nmt_pair_dir(models_dir / spec.pair) is not None]
+        existing = probe_nmt_models(search_dirs)
+        if existing.complete:
+            return "本地截屏翻译模型（en_zh / zh_en）已就绪"
+        missing_set = set(existing.missing_pairs)
+        pending = [spec for spec in specs if spec.pair in missing_set]
+        if not pending:
+            pending = [spec for spec in specs if validate_nmt_pair_dir(models_dir / spec.pair) is not None]
         if not pending:
             return "本地截屏翻译模型（en_zh / zh_en）已就绪"
         overall_total = sum(max(0, spec.approx_bytes) for spec in pending) or None
@@ -479,7 +495,7 @@ def nmt_download_action(
         try:
             with client_factory() as client:
                 for idx, spec in enumerate(pending, 1):
-                    dl_path = models_dir / f".{spec.pair}.download"
+                    dl_path = models_dir / f".ovi-nmt-{spec.pair}.download"
                     stage = f"下载截屏翻译模型 {spec.pair}（{idx}/{len(pending)}）"
                     got = download_verified_sha256(
                         client,
@@ -506,7 +522,7 @@ def nmt_download_action(
         finally:
             nmt_download_cleanup(models_dir)
 
-        probe = probe_nmt_models([models_dir])
+        probe = probe_nmt_models(search_dirs)
         if not probe.complete:
             reasons = [
                 f"{pair}({probe.corrupt_pairs[pair]})" if pair in probe.corrupt_pairs else pair

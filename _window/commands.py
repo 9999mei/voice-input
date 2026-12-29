@@ -56,7 +56,12 @@ def parse_command(line: str) -> Command | None:
     if cmd == "theme":
         theme = data.get("theme")
         effective = data.get("effective")
-        if theme in _VALID_THEMES and effective in _VALID_EFFECTIVE:
+        if (
+            isinstance(theme, str)
+            and isinstance(effective, str)
+            and theme in _VALID_THEMES
+            and effective in _VALID_EFFECTIVE
+        ):
             return SetTheme(theme=theme, effective=effective)
         return None
     return None

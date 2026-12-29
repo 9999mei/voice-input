@@ -220,11 +220,11 @@ def build_sandbox_runtime(
     sandbox_logs_dir = assert_sandbox_path(root / "logs")
     sandbox_logs_dir.mkdir(parents=True, exist_ok=True)
     components = ComponentRegistry()
-    effective_translate_ocr = translate_ocr if translate_ocr is not None else translate
+    # 严格隔离：图译（translate_ocr / translate_blocks）绝不隐式回退到 Ollama translate
     effective_translate_blocks = (
         translate_blocks
         if translate_blocks is not None
-        else (_default_translate_blocks(effective_translate_ocr) if effective_translate_ocr is not None else None)
+        else (_default_translate_blocks(translate_ocr) if translate_ocr is not None else None)
     )
     runtime = Runtime(
         config=config,
@@ -237,7 +237,7 @@ def build_sandbox_runtime(
         transcribe=transcribe,
         polish=polish,
         translate=translate,
-        translate_ocr=effective_translate_ocr,
+        translate_ocr=translate_ocr,
         translate_blocks=effective_translate_blocks,
         ocr=ocr,
         ocr_layout=ocr_layout,
