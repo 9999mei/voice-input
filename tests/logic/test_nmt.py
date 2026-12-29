@@ -34,6 +34,7 @@ from _nmt import (
     find_comment_start,
     install_nmt_package,
     is_pure_code_line,
+    normalize_identifier_for_nmt,
     probe_nmt_capability,
     probe_nmt_models,
     split_text_by_token_budget,
@@ -538,3 +539,65 @@ def test_install_nmt_package_sha256_whitelist_no_stanza_corrupt_reject_and_probe
     assert probe_both.pair_dirs["zh_en"] == bundled_root / "zh_en"
     cap_ok = probe_nmt_capability([tmp_path / "data_nmt", bundled_root])
     assert cap_ok.available is True
+
+
+def test_hyphenated_slash_ui_terms_acronyms_identifier_normalization_and_sentence_split(tmp_path: Path):
+    """回归：连字符/斜杠/破折号界面项与小写自然语言不被误杀为代码；版本号与技术短缩写原样保留；按句拆翻。"""
+    # 1. 连字符、斜杠、破折号及小写自然语言全部进入 prose 翻译（不再被当成减法/除法/代码关键字跳过）
+    for ui_item in (
+        "iphone-control",
+        "lithium-trace",
+        "supervisor-agents",
+        "ppBrowser",
+        "auto-save",
+        "read-only",
+        "Settings - General",
+        "Home / Settings",
+        "Yes/No",
+        "On/Off",
+        "return home",
+        "class schedule",
+        "import settings from disk",
+        "YES",
+        "SAVE",
+    ):
+        assert not is_pure_code_line(ui_item), ui_item
+        assert classify_code_or_prose(ui_item).kind == "prose", ui_item
+
+    # 2. 版本号与常见技术短缩写原样保留防 NMT 幻觉
+    for keep_token in ("v3.5.1", "V2.0.0-rc1", "OK", "AI", "PDF", "CPU", "GPU", "USB-C", "HTTPS", "+"):
+        assert classify_code_or_prose(keep_token).kind == "keep", keep_token
+
+    # 3. 单条英文粘连标识符插空格拆词；普通多词句子与中文保持原样
+    assert normalize_identifier_for_nmt("supervisor-agents", source_lang="en") == "supervisor agents"
+    assert normalize_identifier_for_nmt("ppBrowser", source_lang="en") == "pp Browser"
+    assert normalize_identifier_for_nmt("open_file_dialog", source_lang="en") == "open file dialog"
+    assert normalize_identifier_for_nmt("Settings - General", source_lang="en") == "Settings - General"
+    assert normalize_identifier_for_nmt("supervisor-agents", source_lang="zh") == "supervisor-agents"
+
+    # 4. 长短多句按句号/问号/感叹号拆句同批并行翻译，并在中文相邻句末标点间不留多余空格
+    _create_fake_pair_dir(tmp_path, "en_zh")
+    seen_batches: list[list[str]] = []
+
+    def handler(batch: list[list[str]], _max_len: int) -> list[list[str]]:
+        texts = ["".join(row).replace("\u2581", " ").strip() for row in batch]
+        seen_batches.append(texts)
+        mapping = {
+            "iphone control": ["\u2581iphone", "\u2581控制器"],
+            "pp Browser": ["\u2581pp", "\u2581浏览器"],
+            "First sentence.": ["\u2581第一句", "。"],
+            "Second sentence!": ["\u2581第二句", "！"],
+        }
+        return [mapping.get(t, [f"\u2581译:{t}"]) for t in texts]
+
+    engine = LocalNmtEngine([tmp_path], backend_factory=lambda _p, _d: _StubBackend(handler=handler))
+    out, chunks = engine.translate_items(
+        ["iphone-control", "ppBrowser", "v3.5.1", "OK", "First sentence. Second sentence!"],
+        source_lang="en",
+        target_lang="zh",
+        single_line=True,
+    )
+    assert seen_batches == [["iphone control", "pp Browser", "First sentence.", "Second sentence!"]]
+    assert chunks == 4
+    assert out == ["iphone 控制器", "pp 浏览器", "v3.5.1", "OK", "第一句。第二句！"]
+

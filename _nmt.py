@@ -391,17 +391,17 @@ _FLOOR_DIV_RHS_RE = re.compile(
     r"\s*(?:[:;,)\]}]\s*)?(?:#.*)?$"
 )
 
-# 纯代码行语法特征：严控误伤含 `->` / `>=` / `<=` 的自然语言句子（R1/R2）
+# 纯代码行语法特征：只拦确定性代码语法，绝不把 `-` / `/` / `->` / `>=` / `<=` 界面词与自然语言误判为代码
 _CODE_KEYWORD_START_RE = re.compile(
     r"^\s*(?:"
     r"(?:async\s+)?def\s+[A-Za-z_]\w*\s*\("
-    r"|class\s+[A-Za-z_]\w*"
+    r"|class\s+[A-Za-z_]\w*\s*(?:\(|:|extends\b|implements\b|\{|<)"
     r"|from\s+[A-Za-z_][\w.]*\s+import\s+"
-    r"|import\s+[A-Za-z_][\w.]*"
-    r"|return(?:\s+.+|$)"
-    r"|yield(?:\s+.+|$)"
-    r"|assert\s+.+"
-    r"|raise\s+[A-Za-z_]\w*"
+    r"|import\s+[A-Za-z_][\w.]*(?:\s*,\s*[A-Za-z_][\w.]*|\s+as\s+[A-Za-z_]\w*)*\s*;?\s*$"
+    r"|return(?:\s*$|\s*;|\s+(?:None|True|False|null|undefined|this|self|[+-]?\d|['\"`(\[{]|.*[()\[\]{}=.;]|.*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>)))"
+    r"|yield(?:\s*$|\s*;|\s+(?:from\s+\S+|None|True|False|[+-]?\d|['\"`(\[{]|.*[()\[\]{}=.;]|.*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>)))"
+    r"|assert\s+(?:.*[()\[\]{}=.;]|.*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>))"
+    r"|raise\s+[A-Za-z_]\w*(?:\s*\(|\s*$|;)"
     r"|(?:if|elif|while)\s+.+:\s*$"
     r"|else\s*:\s*$|try\s*:\s*$|finally\s*:\s*$|except(?:\s+.+)?:\s*$"
     r"|for\s+.+\s+in\s+.+:\s*$"
@@ -419,13 +419,54 @@ _CODE_CALL_OR_STMT_RE = re.compile(
     r"^\s*(?:await\s+)?[A-Za-z_$][\w$.]*\([^)]*\)\s*[;:]?\s*$"
 )
 _EXPR_ATOM = r"(?:[+-]?\d+(?:\.\d+)?|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\([^()]*\)|\[[^\[\]]*\])*|\([^()]+\))"
+# 仅匹配明确编程比较/逻辑/位运算/整除符，严禁将连字符（iphone-control / auto-save）与斜杠（Yes/No）误判为减法/除法
 _CODE_PURE_EXPR_RE = re.compile(
-    rf"^\s*{_EXPR_ATOM}(?:\s*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>|\+|-|\*|/|%)\s*{_EXPR_ATOM})+\s*[;:]?\s*$"
+    rf"^\s*{_EXPR_ATOM}(?:\s*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>)\s*{_EXPR_ATOM})+\s*[;:]?\s*$"
 )
 _CODE_TRAILING_SYNTAX_RE = re.compile(r"[;{}]\s*$")
 _CODE_CLI_CMD_RE = re.compile(
     r"^\s*(?:sudo|apt|apt-get|pip|pip3|uv|python|python3|npm|pnpm|yarn|node|git|docker|systemctl|journalctl|curl|wget|chmod|chown|mkdir|rm|cp|mv|ls|cd|cat|grep|sed|awk|pytest)\s+(?:-[A-Za-z0-9-]+|\S+/\S+|\S+\.\S+)"
 )
+_VERSION_TOKEN_RE = re.compile(r"^[vV]\d+(?:\.\d+)+(?:[-+._][0-9A-Za-z]+)*$")
+_NO_VOWEL_ACRONYM_RE = re.compile(r"^[BCDFGHJKLMNPQRSTVWXZ]{2,4}$")
+_TECH_ACRONYMS = frozenset(
+    {
+        "OK", "AI", "ID", "UI", "UX", "IP", "IO", "OS", "API", "URL", "URI",
+        "OCR", "ASR", "CPU", "GPU", "NPU", "TPU", "RAM", "ROM", "USB", "USB-C",
+        "GUI", "LAN", "WAN", "APP", "EXE", "DMG", "DEB", "ISO", "ZIP", "TAR", "LOG",
+        "UTF-8", "JSON", "YAML", "HTTP", "HTTPS", "HTML", "CUDA",
+    }
+)
+_STANDALONE_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _is_untranslatable_token(text: str) -> bool:
+    """版本号（v3.5.0）与常见全大写技术短缩写（OK/AI/PDF/CPU/USB-C 等）原样保留，避免轻量 NMT 幻觉。"""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if _VERSION_TOKEN_RE.match(stripped):
+        return True
+    if stripped in _TECH_ACRONYMS:
+        return True
+    if _NO_VOWEL_ACRONYM_RE.match(stripped):
+        return True
+    return False
+
+
+def normalize_identifier_for_nmt(text: str, *, source_lang: str) -> str:
+    """仅对英文单条粘连标识符（kebab-case / snake_case / camelCase）插空格拆词，提升轻量 NMT 命中率。"""
+    if source_lang != "en":
+        return text
+    stripped = text.strip()
+    if not stripped or not _STANDALONE_IDENT_RE.match(stripped):
+        return text
+    if "-" not in stripped and "_" not in stripped and not _CAMEL_SPLIT_RE.search(stripped):
+        return text
+    spaced = stripped.replace("-", " ").replace("_", " ")
+    spaced = _CAMEL_SPLIT_RE.sub(" ", spaced)
+    return " ".join(spaced.split())
 
 
 def _is_floor_division(line: str, slash_idx: int) -> bool:
@@ -539,7 +580,7 @@ class _SplitLinePlan:
 
 def classify_code_or_prose(line: str) -> _SplitLinePlan:
     """将单行/硬行段分流为：原样保留 / 整段自然语言翻译 / 保留代码前缀与注释符仅译注释正文。"""
-    if not has_translatable_language(line):
+    if not has_translatable_language(line) or _is_untranslatable_token(line):
         return _SplitLinePlan("keep", line, "")
 
     hit = find_comment_start(line)
@@ -890,11 +931,18 @@ class LocalNmtEngine:
             if plan.kind == "keep":
                 item_chunk_ranges.append((0, 0, []))
                 continue
-            chunk_pairs = split_text_by_token_budget(
-                plan.translatable,
-                _token_len,
-                max_tokens=self._max_source_tokens,
-            )
+            prepared = normalize_identifier_for_nmt(plan.translatable, source_lang=source_lang)
+            sentence_pairs = _split_keep_sep(prepared, _NMT_SEPARATORS[2])
+            chunk_pairs: list[tuple[str, str]] = []
+            for sent_text, sent_sep in sentence_pairs:
+                sub_pairs = split_text_by_token_budget(
+                    sent_text,
+                    _token_len,
+                    max_tokens=self._max_source_tokens,
+                )
+                for sub_idx, (sub_text, sub_sep) in enumerate(sub_pairs):
+                    tail_sep = sub_sep + sent_sep if sub_idx == len(sub_pairs) - 1 else sub_sep
+                    chunk_pairs.append((sub_text, tail_sep))
             start_idx = len(flat_sources)
             seps: list[str] = []
             for chunk_text, sep in chunk_pairs:
@@ -943,7 +991,22 @@ class LocalNmtEngine:
                 outputs.append(plan.prefix)
                 continue
             pieces = decoded_chunks[start_idx:end_idx]
-            rebuilt = "".join(text + sep for text, sep in zip(pieces, seps))
+            rebuilt_parts: list[str] = []
+            for piece_idx, (text, sep) in enumerate(zip(pieces, seps)):
+                out_sep = sep
+                # 中文相邻译句之间去掉原英文句末空格，避免出现「第一句。 第二句。」多余空格
+                if (
+                    target_lang == "zh"
+                    and piece_idx < len(pieces) - 1
+                    and sep
+                    and sep.strip() == ""
+                    and "\n" not in sep
+                    and text
+                    and text[-1] in "。！？；"
+                ):
+                    out_sep = ""
+                rebuilt_parts.append(text + out_sep)
+            rebuilt = "".join(rebuilt_parts)
             outputs.append(f"{plan.prefix}{rebuilt}")
         return outputs, len(flat_sources)
 
@@ -1045,6 +1108,7 @@ __all__ = [
     "install_nmt_package",
     "is_nmt_pair_complete",
     "is_pure_code_line",
+    "normalize_identifier_for_nmt",
     "probe_nmt_capability",
     "probe_nmt_models",
     "split_text_by_token_budget",
