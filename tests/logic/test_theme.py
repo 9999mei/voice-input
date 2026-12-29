@@ -138,8 +138,8 @@ def test_linux_macos_system_theme_and_resolve_effective_theme():
     assert resolve_effective_theme("dark") == "dark"
     assert resolve_effective_theme("light") == "light"
     assert resolve_effective_theme("system", os_name="windows", reg_api=_fake_reg(0)) == "dark"
-    assert theme_bg_hex("dark") == THEME_BG_DARK_HEX == "#0d1117"
-    assert theme_bg_hex("light") == THEME_BG_LIGHT_HEX == "#f4f6fa"
+    assert theme_bg_hex("dark") == THEME_BG_DARK_HEX == "#09090b"
+    assert theme_bg_hex("light") == THEME_BG_LIGHT_HEX == "#ffffff"
     with pytest.raises(ValueError):
         resolve_effective_theme("sepia")  # type: ignore[arg-type]
     with pytest.raises(ValueError):

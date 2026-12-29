@@ -149,12 +149,13 @@ def test_window_command_uses_internal_window_flag_when_frozen(tmp_path):
     paths = AppPaths.for_roots(config_root=tmp_path / "c", data_root=tmp_path / "d", runtime_dir=tmp_path / "r")
     assert window_command(paths, "https://127.0.0.1:17945", "/setup", theme="dark", frozen=False, executable="/py") == [
         "/py", "-m", "_window", "--url", "https://127.0.0.1:17945/setup", "--cert", str(paths.cert),
-        "--title", APP_DISPLAY_NAME, "--theme", "dark",
+        "--title", APP_DISPLAY_NAME, "--theme", "dark", "--geometry-file", str(paths.window_geometry),
     ]
     assert window_command(paths, "https://127.0.0.1:17945", "/setup", frozen=True,
                           executable="/app/ollama-voice-input") == [
         "/app/ollama-voice-input", INTERNAL_WINDOW_FLAG, "--url", "https://127.0.0.1:17945/setup",
         "--cert", str(paths.cert), "--title", APP_DISPLAY_NAME, "--theme", "system",
+        "--geometry-file", str(paths.window_geometry),
     ]
 
 
@@ -325,6 +326,8 @@ class _FakeWindowEvents:
         self.before_show = _FakeEventSlot()
         self.closing = _FakeEventSlot()
         self.loaded = _FakeEventSlot()
+        self.resized = _FakeEventSlot()
+        self.moved = _FakeEventSlot()
 
 
 class _FakePyWebViewWindow:
@@ -392,22 +395,27 @@ class _FakePyWebViewModule:
         html: str | None = None,
         width: int = 0,
         height: int = 0,
+        x: int | None = None,
+        y: int | None = None,
         text_select: bool = False,
         hidden: bool = False,
         background_color: str | None = None,
     ):
-        self.created.append(
-            {
-                "title": title,
-                "url": url,
-                "html": html,
-                "width": width,
-                "height": height,
-                "text_select": text_select,
-                "hidden": hidden,
-                "background_color": background_color,
-            }
-        )
+        record = {
+            "title": title,
+            "url": url,
+            "html": html,
+            "width": width,
+            "height": height,
+            "text_select": text_select,
+            "hidden": hidden,
+            "background_color": background_color,
+        }
+        if x is not None:
+            record["x"] = x
+        if y is not None:
+            record["y"] = y
+        self.created.append(record)
         self.window = _FakePyWebViewWindow(
             title,
             url,
@@ -853,7 +861,13 @@ def test_external_links_policy_and_webkit_gtk_signal_wiring(monkeypatch):
         RESPONSE = 2
 
     fake_webkit = types.SimpleNamespace(PolicyDecisionType=_PolicyDecisionType)
-    fake_repo = types.SimpleNamespace(Gio=object(), GLib=object(), Gtk=object(), WebKit2=fake_webkit)
+    fake_repo = types.SimpleNamespace(
+        Gdk=types.SimpleNamespace(WindowState=types.SimpleNamespace(MAXIMIZED=4)),
+        Gio=object(),
+        GLib=object(),
+        Gtk=object(),
+        WebKit2=fake_webkit,
+    )
     fake_gi = types.ModuleType("gi")
     fake_gi.require_version = lambda *_a: None  # type: ignore[attr-defined]
     fake_gi.repository = fake_repo  # type: ignore[attr-defined]
@@ -1023,8 +1037,8 @@ def test_pywebview_windows_b3_zero_flash_hide_keepalive_spa_nav_and_live_theme(t
         wv.CoreWebView2 = core
         wv.CoreWebView2InitializationCompleted.fire(wv, type("E", (), {"IsSuccess": True})())
         assert win.hidden is True
-        assert form.BackColor == (255, 0x0D, 0x11, 0x17)
-        assert wv.DefaultBackgroundColor == (255, 0x0D, 0x11, 0x17)
+        assert form.BackColor == (255, 0x09, 0x09, 0x0B)
+        assert wv.DefaultBackgroundColor == (255, 0x09, 0x09, 0x0B)
         assert (9001, True) in titlebar_calls
         assert core.Profile.PreferredColorScheme == _FakePreferredColorScheme.Auto
 
@@ -1060,8 +1074,8 @@ def test_pywebview_windows_b3_zero_flash_hide_keepalive_spa_nav_and_live_theme(t
         # 6) 系统主题切换（system 模式下收到 SystemEvents.UserPreferenceChanged）→ 实时刷新标题栏与底色
         sys_theme["value"] = "light"
         _FakeSystemEvents.UserPreferenceChanged.fire(None, None)
-        assert form.BackColor == (255, 0xF4, 0xF6, 0xFA)
-        assert wv.DefaultBackgroundColor == (255, 0xF4, 0xF6, 0xFA)
+        assert form.BackColor == (255, 0xFF, 0xFF, 0xFF)
+        assert wv.DefaultBackgroundColor == (255, 0xFF, 0xFF, 0xFF)
         assert titlebar_calls[-1] == (9001, False)
 
         # 7) 收到 SetTheme("dark", "dark") → 实时切暗色并锁定，后续系统主题事件不再覆盖
@@ -1476,3 +1490,209 @@ def test_pywebview_r1_r2_races_blank_nav_timeout_pending_route_frontend_not_read
         frontend_retry_s=0.02,
     )
     assert rc_mac == 0
+
+
+def test_pywebview_and_webkit_gtk_geometry_persistence_with_hide_keepalive(tmp_path, monkeypatch):
+    """融合回归（v3.4.12 几何持久化 + B3 隐藏保活与零白闪）：启动恢复宽高/坐标/最大化，关闭隐藏与退出均原子落盘。"""
+    import argparse
+    import importlib
+    import queue
+    import types
+
+    from _window.geometry import WindowGeometry, load_geometry, save_geometry
+
+    cert_path, _der, _pem = _write_fake_cert(tmp_path)
+    geom_file = tmp_path / "window_geometry.json"
+    save_geometry(geom_file, WindowGeometry(width=1400, height=900, x=120, y=60, maximized=True))
+
+    # 1) Windows pywebview：启动按 geometry_file 创建（仍 hidden=True），首帧就绪后恢复最大化，点关闭隐藏即落盘新尺寸
+    tl: list[tuple] = []
+    core = _FakeCoreWebView2(tl)
+    wv = _FakeWebView2Control(tl, initial_core=core)
+    form = _FakeWinForm(wv, tl, invoke_required=False, handle=7777)
+    form.Width, form.Height, form.Left, form.Top = 1400, 900, 120, 60
+    q: queue.Queue[str] = queue.Queue()
+
+    class _Q:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def on_win(win: _FakePyWebViewWindow, started_cb) -> None:
+        win.events.before_show.fire(win)
+        started_cb()
+        assert win.hidden is True and form.WindowState == _FakeFormWindowState.Normal
+        core.NavigationStarting.handlers[0](core, type("S", (), {"Uri": "https://127.0.0.1:17945/", "NavigationId": 5})())
+        core.NavigationCompleted.handlers[0](core, type("N", (), {"IsSuccess": True, "NavigationId": 5})())
+        assert win.hidden is False and form.WindowState == _FakeFormWindowState.Maximized
+        form.WindowState = _FakeFormWindowState.Normal
+        form.Width, form.Height, form.Left, form.Top = 1280, 760, 200, 140
+        assert win.events.closing.fire(win) == [False] and win.hidden is True and not win.destroyed
+        saved = load_geometry(geom_file)
+        assert saved == WindowGeometry(width=1280, height=760, x=200, y=140, maximized=False)
+        q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: win.destroyed, timeout_s=2.0)
+
+    mod = _FakePyWebViewModule(lambda: form, tl, on_win)
+    rc = pywebview_host.run(
+        argparse.Namespace(
+            title=APP_DISPLAY_NAME,
+            url="https://127.0.0.1:17945/",
+            cert=str(cert_path),
+            theme="dark",
+            geometry_file=str(geom_file),
+        ),
+        webview_mod=mod,
+        platform="win32",
+        resources_dir=tmp_path,
+        stdin=_Q(),
+        set_aumid=lambda _a: True,
+        apply_titlebar=lambda _h, **_kw: True,
+        theme_resolver=lambda _p: "dark",
+        cert_action_cls=_FakeCertAction,
+        drawing_color_cls=_FakeDrawingColor,
+        preferred_color_scheme_cls=_FakePreferredColorScheme,
+        window_state_cls=_FakeFormWindowState,
+        reveal_timeout_s=0,
+    )
+    assert rc == 0
+    assert mod.created[0]["width"] == 1400 and mod.created[0]["height"] == 900
+    assert mod.created[0]["x"] == 120 and mod.created[0]["y"] == 60
+    assert mod.created[0]["hidden"] is True and mod.created[0]["background_color"] == THEME_BG_DARK_HEX
+
+    # 2) Linux WebKit2GTK：恢复尺寸/位置/最大化，delete-event 隐藏保活时立刻落盘
+    gtk_geom = tmp_path / "gtk_geometry.json"
+    save_geometry(gtk_geom, WindowGeometry(width=1320, height=840, x=80, y=50, maximized=True))
+    win_signals: dict[str, object] = {}
+    ops: list[tuple] = []
+
+    class _W:
+        def __init__(self, **_kw) -> None:
+            self._size = (1320, 840)
+            self._pos = (80, 50)
+
+        def set_default_size(self, w: int, h: int) -> None:
+            ops.append(("size", w, h))
+
+        def move(self, x: int, y: int) -> None:
+            ops.append(("move", x, y))
+
+        def maximize(self) -> None:
+            ops.append(("maximize",))
+
+        def get_size(self):
+            return self._size
+
+        def get_position(self):
+            return self._pos
+
+        def add(self, _v) -> None:
+            pass
+
+        def connect(self, sig: str, cb) -> None:
+            win_signals[sig] = cb
+
+        def show_all(self) -> None:
+            ops.append(("show_all",))
+
+        def hide(self) -> None:
+            ops.append(("hide",))
+
+        def present(self) -> None:
+            pass
+
+        def destroy(self) -> None:
+            ops.append(("destroy",))
+            win_signals["destroy"]()
+
+    win_box: list[_W] = []
+
+    def _make_win(**kw):
+        w = _W(**kw)
+        win_box.append(w)
+        return w
+
+    gtk_q: queue.Queue[str] = queue.Queue()
+
+    class _GQ:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            item = gtk_q.get()
+            if item == "":
+                raise StopIteration
+            return item
+
+    def fake_main() -> None:
+        win_signals["window-state-event"](None, types.SimpleNamespace(new_window_state=0))
+        win_box[0]._size = (1111, 777)
+        win_box[0]._pos = (33, 44)
+        win_signals["configure-event"](None, None)
+        assert win_signals["delete-event"](None, None) is True
+        assert load_geometry(gtk_geom) == WindowGeometry(width=1111, height=777, x=33, y=44, maximized=False)
+        gtk_q.put('{"cmd": "quit"}\n')
+        _wait_until(lambda: ("destroy",) in ops, timeout_s=2.0)
+
+    class _PT:
+        NAVIGATION_ACTION = 0
+        NEW_WINDOW_ACTION = 1
+
+    fake_wk = types.SimpleNamespace(
+        PolicyDecisionType=_PT,
+        CacheModel=types.SimpleNamespace(DOCUMENT_VIEWER=0),
+        LoadEvent=types.SimpleNamespace(FINISHED=3),
+        WebContext=types.SimpleNamespace(
+            get_default=lambda: types.SimpleNamespace(
+                set_cache_model=lambda _m: None,
+                clear_cache=lambda: None,
+                allow_tls_certificate_for_host=lambda _c, _h: None,
+            )
+        ),
+        WebView=types.SimpleNamespace(
+            new_with_context=lambda _c: types.SimpleNamespace(
+                connect=lambda _s, _cb: None,
+                set_background_color=lambda _r: None,
+                load_uri=lambda _u: None,
+            )
+        ),
+    )
+    fake_gdk = types.SimpleNamespace(
+        RGBA=lambda: types.SimpleNamespace(parse=lambda _s: None),
+        WindowState=types.SimpleNamespace(MAXIMIZED=4),
+    )
+    fake_repo = types.SimpleNamespace(
+        Gdk=fake_gdk,
+        Gio=types.SimpleNamespace(TlsCertificate=types.SimpleNamespace(new_from_file=lambda _p: object())),
+        GLib=types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a), timeout_add=lambda _ms, fn: 1, source_remove=lambda _id: None),
+        Gtk=types.SimpleNamespace(Window=_make_win, main=fake_main, main_quit=lambda: None),
+        WebKit2=fake_wk,
+    )
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda *_a: None  # type: ignore[attr-defined]
+    fake_gi.repository = fake_repo  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+    monkeypatch.delitem(sys.modules, "_window.webkit_gtk", raising=False)
+    wk_mod = importlib.import_module("_window.webkit_gtk")
+
+    assert (
+        wk_mod.run(
+            argparse.Namespace(
+                url="https://127.0.0.1:17945/",
+                cert=str(cert_path),
+                title="t",
+                theme="dark",
+                geometry_file=str(gtk_geom),
+            ),
+            stdin=_GQ(),
+            theme_resolver=lambda _p: "dark",
+        )
+        == 0
+    )
+    assert ("size", 1320, 840) in ops and ("move", 80, 50) in ops and ("maximize",) in ops

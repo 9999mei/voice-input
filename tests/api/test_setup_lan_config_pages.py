@@ -366,8 +366,8 @@ def test_pages_come_only_from_static_v3(tmp_path):
 
     # 2) / 与 /setup 为桌面页，服务端直出 data-theme / data-theme-pref 及匹配底色内联样式（零白闪）
     for theme_pref, expected_eff, expected_bg in (
-        ("dark", "dark", "#0d1117"),
-        ("light", "light", "#f4f6fa"),
+        ("dark", "dark", "#09090b"),
+        ("light", "light", "#ffffff"),
     ):
         assert client.post("/api/v1/config", json={"ui_theme": theme_pref}, headers=local_headers()).status_code == 200
         root_res = client.get("/")

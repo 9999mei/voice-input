@@ -278,7 +278,7 @@ def test_translate_success_sends_think_false_and_source_text_boundary():
     assert out.direction_mode == TranslateDirectionMode.auto
     assert out.chunks == 1
     assert seen[0]["think"] is False
-    assert seen[0]["options"] == {"temperature": 0.0, "num_ctx": 2048}
+    assert seen[0]["options"] == {"temperature": 0.0, "num_ctx": 4096}
     user_msg = seen[0]["messages"][1]["content"]
     assert "源语言: 英文 (en)" in user_msg and "目标语言: 中文 (zh)" in user_msg
     assert "<source_text>\nhello\n</source_text>" in user_msg

@@ -2,9 +2,10 @@
 
 - 信任：只把本应用服务端证书登记为 127.0.0.1 的例外（WebContext.allow_tls_certificate_for_host，逐证书比对），
   不设任何全局忽略；其它主机或其它证书仍按系统规则拒绝。
-- 主题与保活（B3）：启动按 `--theme` 同步 GTK 暗色标题栏属性与 WebView 底色；拦截 `delete-event` 隐藏保活
-  （仅收到 `Quit`/EOF 时真正销毁）；托盘重开通过 `evaluate_javascript` 调 `window.__v3Navigate(route)` 免重载；
-  实时响应 `SetTheme` 命令。stdin 命令在读线程里解析，经 GLib.idle_add 回 GTK 主线程。
+- 主题、保活与几何持久化（B3 + v3.4.12）：启动按 `--theme` 同步 GTK 暗色标题栏属性与 WebView 底色，并按
+  `--geometry-file` 恢复宽高、位置与最大化状态；拦截 `delete-event` 落盘几何并隐藏保活（仅收到 `Quit`/EOF 时真正销毁）；
+  托盘重开通过 `evaluate_javascript` 调 `window.__v3Navigate(route)` 免重载；实时响应 `SetTheme` 命令。
+  stdin 命令在读线程里解析，经 GLib.idle_add 回 GTK 主线程。
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from _platform.theme import EffectiveTheme, resolve_effective_theme, theme_bg_he
 from _window import BackendMissing
 from _window.commands import pump_commands
 from _window.external_links import open_external_url, should_open_externally
+from _window.geometry import WindowGeometry, load_geometry, save_geometry
 from _window.tls_policy import TRUSTED_HOST
 
 try:
@@ -139,6 +141,8 @@ def run(args: argparse.Namespace, *, stdin=None, theme_resolver=resolve_effectiv
     in_stream = sys.stdin if stdin is None else stdin
     initial_pref: UiTheme = getattr(args, "theme", "system") or "system"
     initial_effective: EffectiveTheme = theme_resolver(initial_pref)
+    geometry_file = getattr(args, "geometry_file", None)
+    initial_geom = load_geometry(geometry_file)
 
     context = WebKit2.WebContext.get_default()
     context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)  # 本地 127.0.0.1 主窗口禁磁盘启发式缓存，避免升级后读旧 CSS/JS
@@ -148,12 +152,78 @@ def run(args: argparse.Namespace, *, stdin=None, theme_resolver=resolve_effectiv
     _apply_gtk_theme(view, initial_effective)
     wire_external_link_handlers(view, args.url, WebKit2)
     window = Gtk.Window(title=args.title)
-    window.set_default_size(1180, 820)
+    window.set_default_size(initial_geom.width, initial_geom.height)
+    if initial_geom.x is not None and initial_geom.y is not None:
+        move_fn = getattr(window, "move", None)
+        if callable(move_fn):
+            move_fn(initial_geom.x, initial_geom.y)
     window.add(view)
 
-    state = {"allow_close": False, "loaded": False}
+    state: dict[str, object] = {
+        "allow_close": False,
+        "loaded": False,
+        "width": initial_geom.width,
+        "height": initial_geom.height,
+        "x": initial_geom.x,
+        "y": initial_geom.y,
+        "maximized": initial_geom.maximized,
+    }
+    save_timer: list[int | None] = [None]
+
+    def _cancel_save_timer() -> None:
+        if save_timer[0] is not None:
+            remove_fn = getattr(GLib, "source_remove", None)
+            if callable(remove_fn):
+                remove_fn(save_timer[0])
+            save_timer[0] = None
+
+    def _flush_geometry() -> bool:
+        save_timer[0] = None
+        if not geometry_file:
+            return False
+        save_geometry(
+            geometry_file,
+            WindowGeometry(
+                width=int(state["width"]),  # type: ignore[arg-type]
+                height=int(state["height"]),  # type: ignore[arg-type]
+                x=state["x"],  # type: ignore[arg-type]
+                y=state["y"],  # type: ignore[arg-type]
+                maximized=bool(state["maximized"]),
+            ),
+        )
+        return False
+
+    def _schedule_save() -> None:
+        if not geometry_file:
+            return
+        _cancel_save_timer()
+        timeout_add = getattr(GLib, "timeout_add", None)
+        if callable(timeout_add):
+            save_timer[0] = timeout_add(300, _flush_geometry)
+        else:
+            _flush_geometry()
+
+    def _on_configure(_win, _event) -> bool:
+        if not state["maximized"]:
+            get_size = getattr(window, "get_size", None)
+            get_pos = getattr(window, "get_position", None)
+            if callable(get_size) and callable(get_pos):
+                w, h = get_size()
+                x, y = get_pos()
+                state["width"], state["height"], state["x"], state["y"] = int(w), int(h), int(x), int(y)
+                _schedule_save()
+        return False
+
+    def _on_window_state(_win, event) -> bool:
+        win_state_cls = getattr(Gdk, "WindowState", None) if Gdk is not None else None
+        max_flag = getattr(win_state_cls, "MAXIMIZED", 4) if win_state_cls is not None else 4
+        state["maximized"] = bool(getattr(event, "new_window_state", 0) & max_flag)
+        _schedule_save()
+        return False
 
     def on_delete_event(*_ev) -> bool:
+        _cancel_save_timer()
+        _flush_geometry()
         if state["allow_close"]:
             return False
         hide_fn = getattr(window, "hide", None)
@@ -161,8 +231,15 @@ def run(args: argparse.Namespace, *, stdin=None, theme_resolver=resolve_effectiv
             hide_fn()
         return True  # 拦截关闭转为隐藏保活
 
+    def _on_destroy(*_ev) -> None:
+        _cancel_save_timer()
+        _flush_geometry()
+        Gtk.main_quit()
+
+    window.connect("configure-event", _on_configure)
+    window.connect("window-state-event", _on_window_state)
     window.connect("delete-event", on_delete_event)
-    window.connect("destroy", lambda *_: Gtk.main_quit())
+    window.connect("destroy", _on_destroy)
 
     def tls_failed(_view, failing_uri, _certificate, errors):
         print(f"主界面证书校验失败：{failing_uri}（{errors}）", file=sys.stderr, flush=True)
@@ -205,6 +282,8 @@ def run(args: argparse.Namespace, *, stdin=None, theme_resolver=resolve_effectiv
 
     def quit_() -> bool:
         state["allow_close"] = True
+        _cancel_save_timer()
+        _flush_geometry()
         window.destroy()
         return False
 
@@ -220,6 +299,10 @@ def run(args: argparse.Namespace, *, stdin=None, theme_resolver=resolve_effectiv
     )
     view.load_uri(args.url)
     window.show_all()
+    if initial_geom.maximized:
+        max_fn = getattr(window, "maximize", None)
+        if callable(max_fn):
+            max_fn()
     reader.start()
     Gtk.main()
     return 0

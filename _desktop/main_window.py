@@ -40,6 +40,8 @@ def window_command(
         APP_DISPLAY_NAME,
         "--theme",
         theme,
+        "--geometry-file",
+        str(paths.window_geometry),
     ]
 
 

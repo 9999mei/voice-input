@@ -32,6 +32,7 @@ from _platform._win32_api import apply_windows_titlebar_theme, set_windows_app_u
 from _platform.theme import EffectiveTheme, resolve_effective_theme, theme_bg_hex
 from _window import BackendMissing
 from _window.commands import pump_commands
+from _window.geometry import WindowGeometry, clamp_to_screens, load_geometry, save_geometry
 from _window.tls_policy import allow, load_cert_der
 
 _WINDOWS_ICON_FILENAME = "ollama-voice-input.ico"
@@ -502,19 +503,33 @@ def run(
     app_cert_der = load_cert_der(args.cert)
     in_stream = sys.stdin if stdin is None else stdin
     resolved_platform = sys.platform if platform is None else platform
+    geometry_file = getattr(args, "geometry_file", None)
+    initial_geom = _resolve_initial_geometry(webview, geometry_file)
+    win_kwargs: dict[str, object] = {
+        "width": initial_geom.width,
+        "height": initial_geom.height,
+        "text_select": True,
+        "hidden": True,
+    }
+    if initial_geom.x is not None and initial_geom.y is not None:
+        win_kwargs["x"] = initial_geom.x
+        win_kwargs["y"] = initial_geom.y
 
     initial_pref: UiTheme = getattr(args, "theme", "system") or "system"
     initial_effective: EffectiveTheme = theme_resolver(initial_pref)
     initial_bg = theme_bg_hex(initial_effective)
+    win_kwargs["background_color"] = initial_bg
 
     if resolved_platform != "win32":
         return _run_macos(
             args,
             webview=webview,
             in_stream=in_stream,
+            win_kwargs=win_kwargs,
+            geometry_file=geometry_file,
+            initial_geom=initial_geom,
             initial_pref=initial_pref,
             initial_effective=initial_effective,
-            initial_bg=initial_bg,
             appkit_mod=appkit_mod,
             reveal_timeout_s=reveal_timeout_s,
             frontend_retry_s=frontend_retry_s,
@@ -526,9 +541,11 @@ def run(
         app_cert_der=app_cert_der,
         resources_dir=resources_dir,
         in_stream=in_stream,
+        win_kwargs=win_kwargs,
+        geometry_file=geometry_file,
+        initial_geom=initial_geom,
         initial_pref=initial_pref,
         initial_effective=initial_effective,
-        initial_bg=initial_bg,
         set_aumid=set_aumid,
         apply_titlebar=apply_titlebar,
         theme_resolver=theme_resolver,
@@ -549,22 +566,17 @@ def _run_macos(
     *,
     webview,
     in_stream,
+    win_kwargs: dict[str, object],
+    geometry_file: str | Path | None,
+    initial_geom: WindowGeometry,
     initial_pref: UiTheme,
     initial_effective: EffectiveTheme,
-    initial_bg: str,
     appkit_mod,
     reveal_timeout_s: float,
     frontend_retry_s: float,
 ) -> int:
-    window = webview.create_window(
-        args.title,
-        args.url,
-        width=1180,
-        height=820,
-        text_select=True,
-        hidden=True,
-        background_color=initial_bg,
-    )
+    window = webview.create_window(args.title, args.url, **win_kwargs)
+    flush_geometry = _bind_geometry_persistence(window, geometry_file, initial_geom)
     state_lock = threading.Lock()
     target_nav_completed = False
     frontend_ready = False
@@ -604,6 +616,11 @@ def _run_macos(
                 reveal_timer = None
         _apply_current_theme()
         window.show()
+        if initial_geom.maximized and callable(getattr(window, "maximize", None)):
+            try:
+                window.maximize()
+            except Exception:
+                pass
 
     def _schedule_frontend_retry_locked() -> None:
         nonlocal frontend_timer, frontend_retries
@@ -662,6 +679,7 @@ def _run_macos(
 
     def _on_closing(*_ev) -> bool:
         nonlocal user_hidden, initial_revealed
+        flush_geometry()
         with state_lock:
             if allow_close:
                 return True
@@ -728,6 +746,7 @@ def _run_macos(
 
     def handle_quit() -> None:
         nonlocal allow_close
+        flush_geometry()
         with state_lock:
             allow_close = True
             _cancel_timers_locked()
@@ -758,6 +777,7 @@ def _run_macos(
     try:
         webview.start(started_non_win)
     finally:
+        flush_geometry()
         with state_lock:
             _cancel_timers_locked()
     return 0
@@ -770,9 +790,11 @@ def _run_windows(
     app_cert_der: bytes,
     resources_dir: Path,
     in_stream,
+    win_kwargs: dict[str, object],
+    geometry_file: str | Path | None,
+    initial_geom: WindowGeometry,
     initial_pref: UiTheme,
     initial_effective: EffectiveTheme,
-    initial_bg: str,
     set_aumid: Callable[[str], bool],
     apply_titlebar: Callable[..., bool],
     theme_resolver: Callable[[UiTheme], EffectiveTheme],
@@ -789,15 +811,8 @@ def _run_windows(
     set_aumid(APP_USER_MODEL_ID)
     ico_path = Path(resources_dir) / _WINDOWS_ICON_FILENAME
     icon_arg = str(ico_path) if ico_path.is_file() else None
-    window = webview.create_window(
-        args.title,
-        html="",
-        width=1180,
-        height=820,
-        text_select=True,
-        hidden=True,
-        background_color=initial_bg,
-    )
+    window = webview.create_window(args.title, html="", **win_kwargs)
+    flush_geometry = _bind_geometry_persistence(window, geometry_file, initial_geom)
 
     state_lock = threading.Lock()
     pending_url = args.url
@@ -886,6 +901,20 @@ def _run_windows(
         _apply_current_theme_on_ui()
         native_form = getattr(window, "native", None)
         _restore_and_activate_win_form(native_form, window, window_state_cls=window_state_cls)
+        if initial_geom.maximized:
+            max_fn = getattr(window, "maximize", None)
+            if callable(max_fn):
+                try:
+                    max_fn()
+                except Exception:
+                    pass
+            elif native_form is not None and not _is_disposed(native_form):
+                state_cls = _resolve_form_window_state(window_state_cls)
+                maximized = getattr(state_cls, "Maximized", 2) if state_cls is not None else 2
+                try:
+                    native_form.WindowState = maximized
+                except Exception:
+                    pass
 
     def _schedule_frontend_retry_locked() -> None:
         nonlocal frontend_timer, frontend_retries
@@ -1083,6 +1112,7 @@ def _run_windows(
 
     def _on_closing(*_event_args) -> bool:
         nonlocal user_hidden, initial_revealed
+        flush_geometry()
         with state_lock:
             if allow_close or init_failed:
                 return True
@@ -1155,6 +1185,7 @@ def _run_windows(
 
     def handle_quit() -> None:
         nonlocal allow_close
+        flush_geometry()
         with state_lock:
             allow_close = True
             _cancel_timers_locked()
@@ -1173,10 +1204,144 @@ def _run_windows(
     try:
         webview.start(started_win, **start_kwargs)
     finally:
+        flush_geometry()
         with state_lock:
             _cancel_timers_locked()
         _unbind_system_events()
     return exit_code
+
+
+def _resolve_initial_geometry(webview_mod, geometry_file: str | Path | None) -> WindowGeometry:
+    geom = load_geometry(geometry_file)
+    raw_screens = getattr(webview_mod, "screens", None) or ()
+    screen_rects: list[tuple[int, int, int, int]] = []
+    for scr in raw_screens:
+        try:
+            sx = int(getattr(scr, "x", 0))
+            sy = int(getattr(scr, "y", 0))
+            sw = int(getattr(scr, "width", 0))
+            sh = int(getattr(scr, "height", 0))
+            if sw > 0 and sh > 0:
+                screen_rects.append((sx, sy, sw, sh))
+        except (TypeError, ValueError):
+            continue
+    return clamp_to_screens(geom, screen_rects) if screen_rects else geom
+
+
+def _snapshot_native_geometry(window, fallback: WindowGeometry) -> WindowGeometry | None:
+    """优先从 WinForms 原生窗体读取精确几何（最小化时返回 None 跳过；最大化时保留 RestoreBounds）。"""
+    native = getattr(window, "native", None)
+    if native is not None and not _is_disposed(native):
+        ws = getattr(native, "WindowState", None)
+        ws_name = str(ws).split(".")[-1].lower() if ws is not None else ""
+        if ws_name == "minimized":
+            return None
+        if ws_name == "maximized":
+            rb = getattr(native, "RestoreBounds", None)
+            if rb is not None:
+                try:
+                    rw, rh = int(rb.Width), int(rb.Height)
+                    if rw > 0 and rh > 0:
+                        return WindowGeometry(width=rw, height=rh, x=int(rb.X), y=int(rb.Y), maximized=True)
+                except Exception:
+                    pass
+            return WindowGeometry(
+                width=fallback.width, height=fallback.height, x=fallback.x, y=fallback.y, maximized=True
+            )
+        try:
+            nw, nh = int(native.Width), int(native.Height)
+            nx, ny = int(native.Left), int(native.Top)
+            if nw > 0 and nh > 0:
+                return WindowGeometry(width=nw, height=nh, x=nx, y=ny, maximized=False)
+        except Exception:
+            pass
+    try:
+        ww = int(getattr(window, "width", 0) or 0)
+        wh = int(getattr(window, "height", 0) or 0)
+        wx = getattr(window, "x", None)
+        wy = getattr(window, "y", None)
+        if ww > 0 and wh > 0:
+            return WindowGeometry(
+                width=ww,
+                height=wh,
+                x=int(wx) if isinstance(wx, (int, float)) else fallback.x,
+                y=int(wy) if isinstance(wy, (int, float)) else fallback.y,
+                maximized=False,
+            )
+    except Exception:
+        pass
+    return fallback
+
+
+def _bind_geometry_persistence(
+    window,
+    geometry_file: str | Path | None,
+    initial: WindowGeometry,
+) -> Callable[[], None]:
+    """监听窗口缩放与移动防抖保存几何状态，并返回供隐藏/关闭/退场调用的立即落盘函数（不额外叠加 closing 回调）。"""
+    if not geometry_file:
+        return lambda: None
+    events = getattr(window, "events", None)
+    lock = threading.Lock()
+    current: list[WindowGeometry] = [initial]
+    timer_box: list[threading.Timer | None] = [None]
+
+    def _flush() -> None:
+        snap = _snapshot_native_geometry(window, current[0])
+        with lock:
+            if snap is not None:
+                current[0] = snap
+            timer = timer_box[0]
+            timer_box[0] = None
+            geom = current[0]
+        if timer is not None:
+            timer.cancel()
+        save_geometry(geometry_file, geom)
+
+    def _schedule() -> None:
+        snap = _snapshot_native_geometry(window, current[0])
+        if snap is None:
+            return
+        with lock:
+            current[0] = snap
+            old = timer_box[0]
+            if old is not None:
+                old.cancel()
+            t = threading.Timer(0.3, _flush)
+            t.daemon = True
+            timer_box[0] = t
+            t.start()
+
+    def _on_resized(width: int, height: int) -> None:
+        snap = _snapshot_native_geometry(window, current[0])
+        if snap is None:
+            return
+        if not snap.maximized and int(width) > 0 and int(height) > 0:
+            snap = WindowGeometry(width=int(width), height=int(height), x=snap.x, y=snap.y, maximized=False)
+        with lock:
+            current[0] = snap
+        _schedule()
+
+    def _on_moved(x: int, y: int) -> None:
+        snap = _snapshot_native_geometry(window, current[0])
+        if snap is None or snap.maximized:
+            return
+        with lock:
+            current[0] = WindowGeometry(
+                width=snap.width, height=snap.height, x=int(x), y=int(y), maximized=False
+            )
+        _schedule()
+
+    if events is not None:
+        for name, handler in (("resized", _on_resized), ("moved", _on_moved)):
+            hook = getattr(events, name, None)
+            if hook is not None:
+                try:
+                    hook += handler
+                except Exception:
+                    pass
+
+    return _flush
 
 
 __all__ = ["DEFAULT_REVEAL_TIMEOUT_S", "run"]

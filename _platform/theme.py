@@ -18,8 +18,8 @@ from _platform.detect import detect_os
 from _platform.protocol import OsName
 
 EffectiveTheme = Literal["light", "dark"]
-THEME_BG_LIGHT_HEX = "#f4f6fa"
-THEME_BG_DARK_HEX = "#0d1117"
+THEME_BG_LIGHT_HEX = "#ffffff"
+THEME_BG_DARK_HEX = "#09090b"
 
 Runner = Callable[..., subprocess.CompletedProcess]
 PortalColorSchemeReader = Callable[[], int | None]

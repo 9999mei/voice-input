@@ -65,7 +65,7 @@ _CHUNK_SEPARATORS: tuple[re.Pattern[str], ...] = (
 
 _TRANSLATE_OPTIONS: dict[str, Any] = {
     "temperature": 0.0,
-    "num_ctx": 2048,
+    "num_ctx": 4096,
 }
 
 
