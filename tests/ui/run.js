@@ -88,4 +88,4 @@ const summary = [
 fs.writeFileSync(path.join(logDir, "summary.txt"), summary);
 fs.writeFileSync(path.join(gateDir, "summary.txt"), summary);
 console.log(summary);
-process.exit(ok ? 0 : 1);
+process.exitCode = ok ? 0 : 1;
