@@ -31,6 +31,10 @@ def _real_rapidocr():
         pytest.skip(reason)
 
 
+# 简/繁中文段落启用去空白后逐字严格相等校验，杜绝个别繁体字混简滑过 0.9 相似度阈值（R5）
+STRICT_EXACT_SAMPLES = frozenset({"traditional_paragraph", "chinese_paragraph"})
+
+
 @pytest.mark.parametrize("name", ACCURACY_SAMPLES)
 def test_every_truth_line_is_recognized_in_place_with_blocks_and_wraps(name: str) -> None:
     sample = all_samples()[name]
@@ -42,8 +46,10 @@ def test_every_truth_line_is_recognized_in_place_with_blocks_and_wraps(name: str
         hits = [(index, line) for index, line in found if bbox_close(line.bbox, truth.bbox)]
         assert hits, f"{truth.text!r} 没有行框偏差 ≤{BBOX_TOLERANCE_PX}px 的识别行（真值 {truth.bbox}）"
         index, line = hits[0]
-        # RapidOCR PP-OCRv6 繁体零混简，全部 11 项样本（含 traditional_paragraph）统一严格比对文本
-        assert text_similar(line.text, truth.text), (truth.text, line.text)
+        if name in STRICT_EXACT_SAMPLES:
+            assert "".join(line.text.split()) == "".join(truth.text.split()), (truth.text, line.text)
+        else:
+            assert text_similar(line.text, truth.text), (truth.text, line.text)
         assert line.soft_wrap == truth.soft_wrap, (truth.text, truth.soft_wrap)
         assert block_of.setdefault(truth.block, index) == index, f"{truth.text!r} 被分到了别的块"
     assert len(set(block_of.values())) == len(block_of), "不同真值块被合成了一块"

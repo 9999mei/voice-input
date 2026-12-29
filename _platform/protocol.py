@@ -224,8 +224,14 @@ def crop_capture_region(
                 f"BGRA 截图尺寸与字节数不匹配：pixel_size={capture.pixel_size!r}, bytes={len(capture.raw_bgra)}"
             )
         box = _compute_crop_box(img_w, img_h, virtual_rect, region)
-        img = Image.frombuffer("RGB", (img_w, img_h), capture.raw_bgra, "raw", "BGRX", 0, 1)
-        cropped = img.crop(box)
+        px0, py0, px1, py1 = box
+        cw, ch = px1 - px0, py1 - py0
+        # 直接按行切片选区 BGRA 字节再转 RGB，避免把整张 4K 画面解码为 RGB 后再裁切
+        stride = img_w * 4
+        row_start, row_end = px0 * 4, px1 * 4
+        mv = memoryview(capture.raw_bgra)
+        region_bgra = b"".join(mv[y * stride + row_start : y * stride + row_end] for y in range(py0, py1))
+        cropped = Image.frombuffer("RGB", (cw, ch), region_bgra, "raw", "BGRX", 0, 1)
         buf = io.BytesIO()
         cropped.save(buf, format="PNG")
         out = buf.getvalue()

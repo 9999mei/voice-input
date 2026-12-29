@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
+import struct
 import threading
 import uuid
 import zipfile
@@ -97,6 +99,17 @@ class NmtModelsProbe:
     pair_dirs: dict[str, Path]
     missing_pairs: tuple[str, ...]
     bytes_on_disk: int
+    corrupt_pairs: dict[str, str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.corrupt_pairs is None:
+            object.__setattr__(self, "corrupt_pairs", {})
+
+
+_SP_VALIDATE_LOCK = threading.Lock()
+_SP_VALIDATE_CACHE: dict[tuple[str, int, int], str | None] = {}
+_CT2_MAX_BINARY_VERSION = 6
+_CT2_MAX_SPEC_NAME_LEN = 128
 
 
 def _dir_bytes(root: Path) -> int:
@@ -107,44 +120,146 @@ def _dir_bytes(root: Path) -> int:
     return total
 
 
-def is_nmt_pair_complete(pair_dir: Path) -> bool:
-    """单个方向模型目录是否包含全部必需文件且均非空。"""
+def _validate_ct2_model_bin_header(path: Path) -> str | None:
+    """轻量校验 CTranslate2 `model.bin` 二进制文件头（version ∈ [1..6] + 合法 spec 名 + revision/vars 槽位）。"""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(256)
+    except OSError as exc:
+        return f"model/model.bin 无法读取：{exc}"
+    if len(head) < 16:
+        return "model/model.bin 文件过短（已截断或损坏）"
+    binary_version = struct.unpack_from("<I", head, 0)[0]
+    if not (1 <= binary_version <= _CT2_MAX_BINARY_VERSION):
+        return f"model/model.bin 文件头非法（binary_version={binary_version}）"
+    spec_len = struct.unpack_from("<H", head, 4)[0]
+    if spec_len < 2 or spec_len > _CT2_MAX_SPEC_NAME_LEN or 6 + spec_len + 8 > len(head):
+        return f"model/model.bin 模型规格头损坏（spec_len={spec_len}）"
+    spec_raw = head[6 : 6 + spec_len]
+    if spec_raw[-1] != 0:
+        return "model/model.bin 模型规格名缺少结束符"
+    try:
+        spec_name = spec_raw[:-1].decode("ascii")
+    except UnicodeDecodeError:
+        return "model/model.bin 模型规格名非合法 ASCII"
+    if not spec_name or not all(32 <= ord(ch) <= 126 for ch in spec_name):
+        return "model/model.bin 模型规格名非法"
+    return None
+
+
+def _validate_sentencepiece_model(path: Path) -> str | None:
+    """校验 `sentencepiece.model` 可被 SentencePieceProcessor 解析，按 `(path, mtime_ns, size)` 轻量缓存。"""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return f"sentencepiece.model 无法读取：{exc}"
+    if st.st_size <= 0:
+        return "sentencepiece.model 为空文件"
+    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    with _SP_VALIDATE_LOCK:
+        if cache_key in _SP_VALIDATE_CACHE:
+            return _SP_VALIDATE_CACHE[cache_key]
+    try:
+        import sentencepiece as spm
+    except ImportError as exc:
+        return f"缺少 sentencepiece 依赖：{exc}"
+    err: str | None = None
+    try:
+        proc = spm.SentencePieceProcessor()
+        loaded = proc.Load(str(path))
+        if not loaded:
+            err = "sentencepiece.model 加载返回失败"
+    except Exception as exc:
+        err = f"sentencepiece.model 损坏或无法解析：{exc}"
+    with _SP_VALIDATE_LOCK:
+        if len(_SP_VALIDATE_CACHE) > 64:
+            _SP_VALIDATE_CACHE.clear()
+        _SP_VALIDATE_CACHE[cache_key] = err
+    return err
+
+
+def validate_nmt_pair_dir(pair_dir: Path) -> str | None:
+    """校验单个方向模型目录完整性与结构可读性；合法返回 None，缺失或损坏返回中文原因。"""
     if not pair_dir.is_dir():
-        return False
-    for rel in NMT_REQUIRED_FILES:
-        file_path = pair_dir / rel
-        if not file_path.is_file() or file_path.stat().st_size <= 0:
-            return False
-    return True
+        return "模型目录不存在"
+    missing = [
+        rel
+        for rel in NMT_REQUIRED_FILES
+        if not (pair_dir / rel).is_file() or (pair_dir / rel).stat().st_size <= 0
+    ]
+    if missing:
+        return f"缺少或为空：{', '.join(missing)}"
+
+    # 1. model/config.json 必须是合法 JSON 对象
+    try:
+        cfg_raw = json.loads((pair_dir / "model" / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(cfg_raw, dict):
+            return "model/config.json 损坏（根节点不是 JSON 对象）"
+    except (OSError, ValueError) as exc:
+        return f"model/config.json 损坏（非合法 JSON）：{exc}"
+
+    # 2. model/shared_vocabulary.json 必须是非空 JSON 列表
+    try:
+        vocab_raw = json.loads((pair_dir / "model" / "shared_vocabulary.json").read_text(encoding="utf-8"))
+        if not isinstance(vocab_raw, list) or not vocab_raw:
+            return "model/shared_vocabulary.json 损坏（词表为空或格式错误）"
+    except (OSError, ValueError) as exc:
+        return f"model/shared_vocabulary.json 损坏（非合法 JSON）：{exc}"
+
+    # 3. model/model.bin 二进制头校验
+    bin_err = _validate_ct2_model_bin_header(pair_dir / "model" / "model.bin")
+    if bin_err is not None:
+        return bin_err
+
+    # 4. sentencepiece.model 原生 ModelProto 解析校验
+    sp_err = _validate_sentencepiece_model(pair_dir / "sentencepiece.model")
+    if sp_err is not None:
+        return sp_err
+    return None
+
+
+def is_nmt_pair_complete(pair_dir: Path) -> bool:
+    """单个方向模型目录是否完整且结构可读（JSON/二进制头/SentencePiece 均校验通过）。"""
+    return validate_nmt_pair_dir(pair_dir) is None
 
 
 def probe_nmt_models(search_dirs: Sequence[Path]) -> NmtModelsProbe:
-    """按优先顺序扫描候选目录（如 `[paths.nmt_models_dir, paths.bundled_nmt_models_dir]`），返回就绪状态。"""
+    """按优先顺序扫描候选目录（如 `[paths.nmt_models_dir, paths.bundled_nmt_models_dir]`），返回就绪与损坏事实。"""
     pair_dirs: dict[str, Path] = {}
     missing: list[str] = []
+    corrupt: dict[str, str] = {}
     total_bytes = 0
     for spec in NMT_MODEL_MANIFEST:
         found: Path | None = None
+        first_corrupt: str | None = None
         for base in search_dirs:
             candidate = Path(base) / spec.pair
-            if is_nmt_pair_complete(candidate):
+            if not candidate.exists():
+                continue
+            err = validate_nmt_pair_dir(candidate)
+            if err is None:
                 found = candidate
                 break
+            if first_corrupt is None:
+                first_corrupt = err
         if found is not None:
             pair_dirs[spec.pair] = found
             total_bytes += _dir_bytes(found)
         else:
             missing.append(spec.pair)
+            if first_corrupt is not None:
+                corrupt[spec.pair] = first_corrupt
     return NmtModelsProbe(
         complete=not missing,
         pair_dirs=pair_dirs,
         missing_pairs=tuple(missing),
         bytes_on_disk=total_bytes,
+        corrupt_pairs=corrupt,
     )
 
 
 def probe_nmt_capability(search_dirs: Sequence[Path]) -> SetupCapability:
-    """返回设置页只读能力项：本地截屏翻译模型（Argos NMT）。"""
+    """返回设置页只读能力项：本地截屏翻译模型（Argos NMT），缺失或损坏均明确报 available=False。"""
     label = "本地截屏翻译模型 (NMT)"
     probe = probe_nmt_models(search_dirs)
     if probe.complete:
@@ -155,12 +270,16 @@ def probe_nmt_capability(search_dirs: Sequence[Path]) -> SetupCapability:
             required=False,
             detail="en_zh / zh_en 模型就绪",
         )
+    parts: list[str] = []
+    for pair in probe.missing_pairs:
+        reason = probe.corrupt_pairs.get(pair)
+        parts.append(f"{pair}（{reason}）" if reason else f"{pair}（未安装）")
     return SetupCapability(
         id="nmt_models",
         label=label,
         available=False,
         required=False,
-        detail=f"缺少本地截屏翻译模型：{', '.join(probe.missing_pairs)}（可在设置页一键下载）",
+        detail="本地截屏翻译模型不可用：" + "；".join(parts) + "（可在设置页重新下载）",
     )
 
 
@@ -229,12 +348,12 @@ def install_nmt_package(
         except zipfile.BadZipFile as exc:
             raise LogicError(ErrorCode.dependency_failed, f"NMT 模型包损坏（不是合法 ZIP）: {exc}") from exc
 
-        if not is_nmt_pair_complete(staging):
-            missing = [rel for rel in NMT_REQUIRED_FILES if not (staging / rel).is_file()]
+        validation_err = validate_nmt_pair_dir(staging)
+        if validation_err is not None:
             raise LogicError(
                 ErrorCode.dependency_failed,
-                f"NMT 模型包缺少必需文件：{', '.join(missing)}",
-                details={"missing": missing},
+                f"NMT 模型包校验不通过：{validation_err}",
+                details={"reason": validation_err},
             )
 
         if dest.exists():
@@ -260,16 +379,19 @@ def install_nmt_package(
 
 _CSS_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{3,8}(?:$|[\s,;)\]}'\"])")
 _FLOOR_DIV_LHS_RE = re.compile(r"(?:[A-Za-z_]\w*|\d+(?:\.\d+)?|[)\]])$")
+_FLOOR_DIV_LHS_KEYWORD_RE = re.compile(
+    r"^\s*(?:return|yield|assert|if|elif|while|for|in|and|or|not|raise|lambda|print)\b"
+)
 _FLOOR_DIV_RHS_RE = re.compile(
     r"^[+-]?\s*(?:"
     r"\d+(?:\.\d+)?"
     r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^()]*\)|\[[^\[\]]*\])?"
     r"|\([^()]+\)"
     r")(?:\s*(?:[-+*/%&|^<>]=?|==|!=|//)\s*(?:\d+(?:\.\d+)?|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^()]*\)|\[[^\[\]]*\])?|\([^()]+\)))*"
-    r"\s*(?:[;,)\]}]\s*)?(?:#.*)?$"
+    r"\s*(?:[:;,)\]}]\s*)?(?:#.*)?$"
 )
 
-# 纯代码行语法特征：严控误伤自然语言句子
+# 纯代码行语法特征：严控误伤含 `->` / `>=` / `<=` 的自然语言句子（R1/R2）
 _CODE_KEYWORD_START_RE = re.compile(
     r"^\s*(?:"
     r"(?:async\s+)?def\s+[A-Za-z_]\w*\s*\("
@@ -277,6 +399,8 @@ _CODE_KEYWORD_START_RE = re.compile(
     r"|from\s+[A-Za-z_][\w.]*\s+import\s+"
     r"|import\s+[A-Za-z_][\w.]*"
     r"|return(?:\s+.+|$)"
+    r"|yield(?:\s+.+|$)"
+    r"|assert\s+.+"
     r"|raise\s+[A-Za-z_]\w*"
     r"|(?:if|elif|while)\s+.+:\s*$"
     r"|else\s*:\s*$|try\s*:\s*$|finally\s*:\s*$|except(?:\s+.+)?:\s*$"
@@ -294,7 +418,10 @@ _CODE_ASSIGN_RE = re.compile(r"^\s*[A-Za-z_$][\w$.\[\]]*\s*(?:[:+\-*/%&|^]?=|//\
 _CODE_CALL_OR_STMT_RE = re.compile(
     r"^\s*(?:await\s+)?[A-Za-z_$][\w$.]*\([^)]*\)\s*[;:]?\s*$"
 )
-_CODE_SYMBOL_OPS_RE = re.compile(r"(?:===|!==|=>|->|::|<=|>=|!=|==|&&|\|\||//=|<<|>>)")
+_EXPR_ATOM = r"(?:[+-]?\d+(?:\.\d+)?|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\([^()]*\)|\[[^\[\]]*\])*|\([^()]+\))"
+_CODE_PURE_EXPR_RE = re.compile(
+    rf"^\s*{_EXPR_ATOM}(?:\s*(?:===|!==|==|!=|<=|>=|&&|\|\||//|<<|>>|\+|-|\*|/|%)\s*{_EXPR_ATOM})+\s*[;:]?\s*$"
+)
 _CODE_TRAILING_SYNTAX_RE = re.compile(r"[;{}]\s*$")
 _CODE_CLI_CMD_RE = re.compile(
     r"^\s*(?:sudo|apt|apt-get|pip|pip3|uv|python|python3|npm|pnpm|yarn|node|git|docker|systemctl|journalctl|curl|wget|chmod|chown|mkdir|rm|cp|mv|ls|cd|cat|grep|sed|awk|pytest)\s+(?:-[A-Za-z0-9-]+|\S+/\S+|\S+\.\S+)"
@@ -302,7 +429,7 @@ _CODE_CLI_CMD_RE = re.compile(
 
 
 def _is_floor_division(line: str, slash_idx: int) -> bool:
-    """判定 `line[slash_idx:slash_idx+2] == "//"` 是否为 Python/数学整除运算而非行尾注释。"""
+    """判定 `line[slash_idx:slash_idx+2] == "//"` 是否为 Python/数学整除运算而非行尾注释（R1）。"""
     before = line[:slash_idx].rstrip()
     after = line[slash_idx + 2 :]
     if not before:
@@ -314,11 +441,14 @@ def _is_floor_division(line: str, slash_idx: int) -> bool:
     after_stripped = after.lstrip()
     if not after_stripped:
         return False
-    # 若前面是语句关键字后的自然词组（如 "Set value // comment"）不含赋值/运算符，优先不判为整除
-    has_code_ctx = any(ch in before for ch in ("=", "(", "[", "+", "-", "*", "%", ",")) or len(before.split()) == 1
-    if not has_code_ctx:
+    if not (_FLOOR_DIV_LHS_RE.search(before) and _FLOOR_DIV_RHS_RE.match(after_stripped)):
         return False
-    return bool(_FLOOR_DIV_LHS_RE.search(before) and _FLOOR_DIV_RHS_RE.match(after_stripped))
+    # 左侧须是单表达式、含运算/定界符的表达式、或 Python 语句关键字开头的表达式（防止多词自然语言误判为整除）
+    return (
+        len(before.split()) == 1
+        or any(ch in before for ch in ("=", "(", "[", "+", "-", "*", "%", ",", ":", "<", ">"))
+        or bool(_FLOOR_DIV_LHS_KEYWORD_RE.match(before))
+    )
 
 
 def find_comment_start(line: str) -> tuple[int, str] | None:
@@ -377,7 +507,10 @@ def find_comment_start(line: str) -> tuple[int, str] | None:
 
 
 def is_pure_code_line(text: str) -> bool:
-    """判断无注释片段是否属于纯代码/命令行语句（应原样保留，不送 NMT 破坏标识符与运算符）。"""
+    """判断无注释片段是否属于纯代码/命令行语句（应原样保留，不送 NMT 破坏标识符与运算符）。
+
+    绝不因单处 `->` / `>=` / `<=` 符号把自然语言句子误判为代码（R2）。
+    """
     stripped = text.strip()
     if not stripped:
         return True
@@ -389,11 +522,10 @@ def is_pure_code_line(text: str) -> bool:
         return True
     if _CODE_CALL_OR_STMT_RE.match(stripped):
         return True
-    if _CODE_SYMBOL_OPS_RE.search(stripped):
+    if _CODE_PURE_EXPR_RE.match(stripped):
         return True
     if _CODE_TRAILING_SYNTAX_RE.search(stripped) and not stripped.endswith("。"):
-        # 带分号/花括号结尾且含标识符或引号/括号时视为代码，避免误伤普通英文分号句
-        if any(tok in stripped for tok in ("(", ")", "=", "{", "}", "->")) or stripped.endswith(("{", "}")):
+        if stripped.endswith(("{", "}")) or any(tok in stripped for tok in ("(", ")", "=", "::", "->")):
             return True
     return False
 
@@ -415,18 +547,29 @@ def classify_code_or_prose(line: str) -> _SplitLinePlan:
         idx, marker = hit
         before = line[:idx]
         after = line[idx + len(marker) :]
-        # 计算注释符后的原始前导空白（例如 `# ` 保留 1 个空格）
         body = after.lstrip(" \t")
         ws_after_marker = after[: len(after) - len(body)]
         if not body or not has_translatable_language(body):
             return _SplitLinePlan("keep", line, "")
-        # 仅当注释位于行首或前面是代码（或为空）时按注释分流；防止自然语言里的 `# 标题` 被错误丢失前缀（前缀本身会保留）
         if not before.strip() or is_pure_code_line(before):
             return _SplitLinePlan("comment", f"{before}{marker}{ws_after_marker}", body)
 
     if is_pure_code_line(line):
         return _SplitLinePlan("keep", line, "")
-    return _SplitLinePlan("prose", "", line)
+    # 保留普通自然语言行的原始前导缩进，避免翻译后缩进丢失（R3）
+    lead_len = len(line) - len(line.lstrip(" \t"))
+    return _SplitLinePlan("prose", line[:lead_len], line[lead_len:])
+
+
+def extract_translatable_segments_text(items: Sequence[str]) -> str:
+    """提取所有条目中真正需要翻译的自然语言与注释正文，供自动方向判定避开纯代码干扰（R3）。"""
+    parts = [
+        plan.translatable
+        for item in items
+        for plan in (classify_code_or_prose(item),)
+        if plan.kind != "keep" and plan.translatable
+    ]
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -586,9 +729,18 @@ class _CTranslate2DirectionBackend:
             raise LogicError(ErrorCode.translate_failed, f"缺少本地 NMT 依赖（ctranslate2 / sentencepiece）: {exc}") from exc
 
         self._lock = threading.Lock()
-        self._sp = spm.SentencePieceProcessor()
-        if not self._sp.Load(str(pair_dir / "sentencepiece.model")):
-            raise LogicError(ErrorCode.translate_failed, f"无法加载 SentencePiece 模型: {pair_dir / 'sentencepiece.model'}")
+        sp_path = pair_dir / "sentencepiece.model"
+        try:
+            self._sp = spm.SentencePieceProcessor()
+            if not self._sp.Load(str(sp_path)):
+                raise LogicError(ErrorCode.translate_failed, f"无法加载 SentencePiece 模型: {sp_path}")
+        except LogicError:
+            raise
+        except Exception as exc:
+            raise LogicError(
+                ErrorCode.translate_failed,
+                f"无法加载 SentencePiece 模型（{sp_path}）: {exc}",
+            ) from exc
         try:
             self._translator = ctranslate2.Translator(
                 str(pair_dir / "model"),
@@ -597,11 +749,16 @@ class _CTranslate2DirectionBackend:
                 intra_threads=intra_threads,
                 inter_threads=inter_threads,
             )
+        except LogicError:
+            raise
         except Exception as exc:
             raise LogicError(ErrorCode.translate_failed, f"无法加载 CTranslate2 模型 ({pair_dir}): {exc}") from exc
 
     def encode_pieces(self, text: str) -> list[str]:
-        return list(self._sp.EncodeAsPieces(text))
+        try:
+            return list(self._sp.EncodeAsPieces(text))
+        except Exception as exc:
+            raise LogicError(ErrorCode.translate_failed, f"本地 NMT 分词失败: {exc}") from exc
 
     def translate_tokens(
         self,
@@ -657,10 +814,22 @@ class LocalNmtEngine:
     def _resolve_pair_dir(self, pair: str) -> Path:
         if pair not in NMT_SPECS_BY_PAIR:
             raise LogicError(ErrorCode.invalid_request, f"不支持的本地 NMT 方向: {pair!r}")
+        first_corrupt: str | None = None
         for base in self._search_dirs:
             candidate = base / pair
-            if is_nmt_pair_complete(candidate):
+            if not candidate.exists():
+                continue
+            err = validate_nmt_pair_dir(candidate)
+            if err is None:
                 return candidate
+            if first_corrupt is None:
+                first_corrupt = err
+        if first_corrupt is not None:
+            raise LogicError(
+                ErrorCode.translate_failed,
+                f"本地截屏翻译模型损坏（{pair}：{first_corrupt}），请前往设置页重新下载",
+                details={"corrupt_pair": pair, "reason": first_corrupt},
+            )
         raise LogicError(
             ErrorCode.translate_failed,
             f"本地截屏翻译模型未安装或文件不完整（缺少 {pair}），请前往设置页下载",
@@ -775,10 +944,7 @@ class LocalNmtEngine:
                 continue
             pieces = decoded_chunks[start_idx:end_idx]
             rebuilt = "".join(text + sep for text, sep in zip(pieces, seps))
-            if plan.kind == "comment":
-                outputs.append(f"{plan.prefix}{rebuilt}")
-            else:
-                outputs.append(rebuilt)
+            outputs.append(f"{plan.prefix}{rebuilt}")
         return outputs, len(flat_sources)
 
 
@@ -828,19 +994,18 @@ def translate_text_nmt(
     engine: LocalNmtEngine | None = None,
     search_dirs: Sequence[Path] = (),
 ) -> TranslateResponse:
-    """使用本地 NMT 翻译整段 OCR/图片文本（保留空行与换行结构，复用同一代码分流与 token 分段核心）。"""
-    source = request.text.strip()
-    if not source:
+    """使用本地 NMT 翻译整段 OCR/图片文本（保留每行缩进与换行结构；自动判向基于真实待翻译文本，避免代码干扰）。"""
+    if not request.text.strip():
         raise LogicError(ErrorCode.invalid_request, "翻译文本不能为空")
 
+    lines = request.text.split("\n")
+    translatable_sample = extract_translatable_segments_text(lines)
     direction = resolve_translation_direction(
-        source,
+        translatable_sample or request.text,
         lang_pair=request.lang_pair,
         source_lang=request.source_lang,
         target_lang=request.target_lang,
     )
-    # 按换行拆分以精确保留段落/代码行边界与缩进
-    lines = source.split("\n")
     nmt = engine if engine is not None else LocalNmtEngine(search_dirs)
     translated_lines, chunk_count = nmt.translate_items(
         lines,
@@ -875,6 +1040,7 @@ __all__ = [
     "NmtModelsProbe",
     "classify_code_or_prose",
     "decode_nmt_tokens",
+    "extract_translatable_segments_text",
     "find_comment_start",
     "install_nmt_package",
     "is_nmt_pair_complete",
@@ -884,4 +1050,5 @@ __all__ = [
     "split_text_by_token_budget",
     "translate_blocks_nmt",
     "translate_text_nmt",
+    "validate_nmt_pair_dir",
 ]

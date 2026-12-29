@@ -1,19 +1,24 @@
 """本地轻量 NMT（`_nmt.py`）逻辑层全分支单测（零外网依赖）：
 
-覆盖 B4 全部强约束：
-- SentencePiece 实际 token 预算切分长段、显式传 `max_decoding_length`、截断与空译显式失败；
-- 词法级代码/注释分流（引号内 `#`/`//`、URL `http(s)://`、Python `a // b` 整除、`//=`、CSS `#0f172a`、英文撇号、行尾注释、纯代码行）；
-- `▁`（U+2581）解码残留清理与中文标点去空格；
-- `translate_blocks_nmt` 与 `translate_text_nmt` 共用核心、缺包显式抛 `translate_failed`（不下载不回退）；
-- `install_nmt_package` SHA256 校验、跳过 `stanza/` 白名单原子解压、zip-slip 防护与多目录优先级探测。
+覆盖 B4 与审查项 R1–R4 全部强约束：
+- R1：整除 `//`（`return a // b`、`return a // b  # round down`、`a // b`、`mid = (lo + hi) // 2`、`n //= 2`）绝不误判为行注释；
+- R2：含 `->` / `>=` / `<=` 的自然语言（`Use Settings -> Advanced to continue.`、`Find files >= 10 MB`）绝不误判为纯代码，缺模型时必报 `translate_failed`；
+- R3：自动方向判定基于真实待翻译文本（`timeout = settings.get('timeout', 15)  # 从设置读取超时` 判为 `zh -> en`），保留首行与各行前导缩进；
+- R4：损坏的非空 `sentencepiece.model` / `model/config.json` / `model/shared_vocabulary.json` / `model/model.bin` 在探测期报 `available=False` 且加载/推理统一转为 `LogicError(ErrorCode.translate_failed)`；
+- B4：SentencePiece 实际 token 预算切分长段、显式 `max_decoding_length`、截断与空译显式失败、`▁` 清理、SHA256 校验与跳过 `stanza/` 白名单原子解压。
 """
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import struct
 import zipfile
+from functools import cache
 from pathlib import Path
 
 import pytest
+import sentencepiece as spm
 
 from _contracts import ErrorCode, LogicError, OcrTextBlock, OcrTextLine, TranslateDirectionMode, TranslateRequest
 from _nmt import (
@@ -22,8 +27,10 @@ from _nmt import (
     NMT_MODEL_MANIFEST,
     NMT_REQUIRED_FILES,
     LocalNmtEngine,
+    _CTranslate2DirectionBackend,
     classify_code_or_prose,
     decode_nmt_tokens,
+    extract_translatable_segments_text,
     find_comment_start,
     install_nmt_package,
     is_pure_code_line,
@@ -32,16 +39,55 @@ from _nmt import (
     split_text_by_token_budget,
     translate_blocks_nmt,
     translate_text_nmt,
+    validate_nmt_pair_dir,
 )
+
+
+@cache
+def _valid_sp_model_bytes() -> bytes:
+    """进程内纯内存一次性训练极小真实 SentencePiece ModelProto（~2 KB），零临时文件、零外网、真解析。"""
+    buf = io.BytesIO()
+    spm.SentencePieceTrainer.Train(
+        sentence_iterator=iter(["hello world", "open settings", "read timeout"]),
+        model_writer=buf,
+        vocab_size=21,
+        model_type="unigram",
+        character_coverage=1.0,
+        minloglevel=2,
+    )
+    return buf.getvalue()
+
+
+def _valid_ct2_header_bytes() -> bytes:
+    """构造满足 CTranslate2 v6 规范头部的轻量二进制样本（binary_version=6, spec='TransformerSpec', rev=7, vars=0）。"""
+    spec = b"TransformerSpec\x00"
+    return (
+        struct.pack("<I", 6)
+        + struct.pack("<H", len(spec))
+        + spec
+        + struct.pack("<II", 7, 0)
+    )
+
+
+def _valid_pair_file_contents() -> dict[str, bytes]:
+    return {
+        "sentencepiece.model": _valid_sp_model_bytes(),
+        "model/model.bin": _valid_ct2_header_bytes(),
+        "model/config.json": json.dumps({"add_source_eos": True, "eos_token": "</s>"}).encode("utf-8"),
+        "model/shared_vocabulary.json": json.dumps(["<unk>", "<s>", "</s>", "\u2581hello"]).encode("utf-8"),
+        "metadata.json": json.dumps({"from_code": "en", "to_code": "zh"}).encode("utf-8"),
+        "README.md": b"# OPUS-MT CC-BY 4.0\n",
+    }
 
 
 def _create_fake_pair_dir(base: Path, pair: str) -> Path:
     pair_dir = base / pair
     (pair_dir / "model").mkdir(parents=True, exist_ok=True)
+    contents = _valid_pair_file_contents()
     for rel in NMT_REQUIRED_FILES:
         target = pair_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"fake-weight-bytes")
+        target.write_bytes(contents[rel])
     return pair_dir
 
 
@@ -51,14 +97,16 @@ def _build_fake_argos_zip(
     prefix: str = "translate-en_zh-1_9",
     include_stanza: bool = True,
     omit: set[str] | None = None,
+    overrides: dict[str, bytes] | None = None,
     extra_entries: dict[str, bytes] | None = None,
 ) -> str:
     omit = omit or set()
+    contents = {**_valid_pair_file_contents(), **(overrides or {})}
     with zipfile.ZipFile(zip_path, "w") as zf:
         for rel in (*NMT_REQUIRED_FILES, "metadata.json", "README.md"):
             if rel in omit:
                 continue
-            zf.writestr(f"{prefix}/{rel}", f"content:{rel}".encode("utf-8"))
+            zf.writestr(f"{prefix}/{rel}", contents[rel])
         if include_stanza:
             zf.writestr(f"{prefix}/stanza/resources.json", b"{}")
             zf.writestr(f"{prefix}/stanza/en/tokenize/ewt.pt", b"heavy-stanza-weights")
@@ -106,21 +154,25 @@ def test_decode_nmt_tokens_strips_sentencepiece_u2581_and_cjk_punctuation_spaces
     assert decode_nmt_tokens(en_tokens, target_lang="en") == "The installation will download."
 
 
-def test_lexical_code_comment_splitter_handles_quotes_urls_floor_div_and_css_hex():
+def test_lexical_code_comment_splitter_handles_r1_floor_div_r2_prose_symbols_quotes_and_urls():
     # 1. 引号内的 # 与 // 不是注释
     assert find_comment_start("msg = '# not a comment'") is None
     assert find_comment_start('url = "https://example.com/a//b#frag"') is None
     assert find_comment_start("tpl = `foo // bar # baz`") is None
-    # 引号外紧跟的真实注释仍能准确识别
     assert find_comment_start("msg = '# fake'  # real comment") == (16, "#")
     assert find_comment_start('const u = "https://a.test"; // real js comment') == (28, "//")
 
-    # 2. URL 裸出现（非引号内）不被误切为 // 注释
+    # 2. URL 裸出现不被误切为 // 注释
     assert find_comment_start("Visit https://example.com/docs for help") is None
     assert classify_code_or_prose("Visit https://example.com/docs for help").kind == "prose"
 
-    # 3. Python 整除运算符 // 与 //= 绝不误切为注释；行尾真实 # 注释仍被提取
+    # 3. R1：全部整除形式（含 return a // b、独立 a // b、带 # 行尾注释、if n // 2 > 0:）绝不误切为 // 注释
     for expr in (
+        "a // b",
+        "return a // b",
+        "yield total // count",
+        "assert n // 2 == 3",
+        "if n // 2 > 0:",
         "mid = (lo + hi) // 2",
         "pages = (total + size - 1) // size",
         "q = a // b + 1",
@@ -128,19 +180,35 @@ def test_lexical_code_comment_splitter_handles_quotes_urls_floor_div_and_css_hex
         "ratio = count // len(items)",
     ):
         assert find_comment_start(expr) is None, expr
+        assert is_pure_code_line(expr), expr
         assert classify_code_or_prose(expr).kind == "keep", expr
+
+    ret_comment = classify_code_or_prose("return a // b  # round down")
+    assert ret_comment.kind == "comment"
+    assert ret_comment.prefix == "return a // b  # "
+    assert ret_comment.translatable == "round down"
+
+    expr_comment = classify_code_or_prose("a // b  # integer quotient")
+    assert expr_comment.kind == "comment"
+    assert expr_comment.prefix == "a // b  # "
+    assert expr_comment.translatable == "integer quotient"
 
     floor_with_comment = classify_code_or_prose("q = total // page_size  # compute page count")
     assert floor_with_comment.kind == "comment"
     assert floor_with_comment.prefix == "q = total // page_size  # "
     assert floor_with_comment.translatable == "compute page count"
 
-    # 4. CSS 十六进制色值、C# / PR#42、英文撇号 don't 均不误判
-    assert find_comment_start("color: #0f172a;") is None
-    assert find_comment_start("Use C# and PR#42 to fix it.") is None
+    # 真正的 C/JS // 注释仍准确识别
+    assert find_comment_start("// pure js comment") == (0, "//")
+    assert find_comment_start("const x = 1; // init") == (13, "//")
+    assert find_comment_start("timeout = data.get('timeout', 15) // seconds before giving up") == (34, "//")
     assert find_comment_start("Don't forget user's settings // check") == (29, "//")
 
-    # 5. 纯代码行原样保留；自然语言句子绝不误判为代码
+    # 4. CSS 色值、C# / PR#42
+    assert find_comment_start("color: #0f172a;") is None
+    assert find_comment_start("Use C# and PR#42 to fix it.") is None
+
+    # 5. 纯代码行原样保留
     for code_line in (
         "def load_settings(path):",
         "    with open(path, encoding='utf-8') as fh:",
@@ -154,7 +222,12 @@ def test_lexical_code_comment_splitter_handles_quotes_urls_floor_div_and_css_hex
         assert is_pure_code_line(code_line), code_line
         assert classify_code_or_prose(code_line).kind == "keep", code_line
 
+    # 6. R2：含 -> / >= / <= 等符号的自然语言句子绝不误判为纯代码
     for prose_line in (
+        "Use Settings -> Advanced to continue.",
+        "Find files >= 10 MB",
+        "Click File -> Open -> Recent",
+        "Requires Python >= 3.12 and RAM <= 64 GB.",
         "New Window",
         "Open File...",
         "Press Esc to close the window.",
@@ -166,8 +239,47 @@ def test_lexical_code_comment_splitter_handles_quotes_urls_floor_div_and_css_hex
         assert classify_code_or_prose(prose_line).kind == "prose", prose_line
 
 
+def test_r2_prose_with_arrows_or_comparisons_requires_nmt_model_and_never_returns_source_ok(tmp_path: Path):
+    """R2 回归：缺模型时对含 `->` / `>=` 的自然语言必须显式报 translate_failed，严禁误判纯代码返回原文成功。"""
+    empty_engine = LocalNmtEngine([tmp_path / "missing"])
+    for text in ("Use Settings -> Advanced to continue.", "Find files >= 10 MB"):
+        with pytest.raises(LogicError) as err:
+            translate_text_nmt(TranslateRequest(text=text), engine=empty_engine)
+        assert err.value.code == ErrorCode.translate_failed, text
+
+
+def test_r3_auto_direction_uses_translatable_comment_and_preserves_first_line_indent(tmp_path: Path):
+    """R3 回归：代码带中文注释自动判向为 zh -> en（不受英文代码干扰），且严格保留首行及各行前导缩进。"""
+    _create_fake_pair_dir(tmp_path, "en_zh")
+    _create_fake_pair_dir(tmp_path, "zh_en")
+    used_pairs: list[str] = []
+
+    def make_backend(pair: str, _pair_dir: Path) -> _StubBackend:
+        used_pairs.append(pair)
+        return _StubBackend(
+            handler=lambda batch, _l: [["\u2581Read", "\u2581timeout", "\u2581from", "\u2581settings"] for _ in batch]
+        )
+
+    engine = LocalNmtEngine([tmp_path], backend_factory=make_backend)
+    src = "    timeout = settings.get('timeout', 15)  # 从设置读取超时"
+    assert extract_translatable_segments_text([src]) == "从设置读取超时"
+
+    resp = translate_text_nmt(TranslateRequest(text=src), engine=engine)
+    assert used_pairs == ["zh_en"]
+    assert resp.source_lang == "zh" and resp.target_lang == "en" and resp.direction_mode == TranslateDirectionMode.auto
+    assert resp.text == "    timeout = settings.get('timeout', 15)  # Read timeout from settings"
+
+    # 首行带缩进的自然语言行同样保留前导缩进
+    en_engine = LocalNmtEngine(
+        [tmp_path],
+        backend_factory=lambda _p, _d: _StubBackend(handler=lambda batch, _l: [["\u2581打开设置"] for _ in batch]),
+    )
+    indented_prose = "    Open settings\n        Save changes"
+    prose_resp = translate_text_nmt(TranslateRequest(text=indented_prose), engine=en_engine)
+    assert prose_resp.text == "    打开设置\n        打开设置"
+
+
 def test_split_text_by_token_budget_preserves_separators_and_bounds_tokens():
-    # 每词 1 token，预算 8 tokens：按句/词切分并精确还原
     text = "One two three four. Five six seven eight nine. Ten eleven twelve."
     chunks = split_text_by_token_budget(text, lambda s: len(s.split()), max_tokens=6)
     assert len(chunks) >= 3
@@ -175,7 +287,6 @@ def test_split_text_by_token_budget_preserves_separators_and_bounds_tokens():
         assert len(chunk_text.split()) <= 6
     assert "".join(c + s for c, s in chunks) == text
 
-    # 单超长无空格串走二分硬切
     long_word = "a" * 50
     hard = split_text_by_token_budget(long_word, lambda s: len(s), max_tokens=12)
     assert all(len(c) <= 12 for c, _s in hard)
@@ -199,10 +310,9 @@ def test_translate_blocks_and_text_share_nmt_core_with_code_and_long_chunking(tm
         backend_factory=make_backend,
     )
 
-    # 1. 代码块（纯代码行 + 整除行 + 纯注释 + 行尾注释）+ 段落块（含长段自动按 token 预算切块）
     code_lines = [
         OcrTextLine(bbox=(10, 10, 180, 14), text="def load_settings(path):"),
-        OcrTextLine(bbox=(38, 30, 160, 14), text="mid = (lo + hi) // 2"),
+        OcrTextLine(bbox=(38, 30, 160, 14), text="return a // b  # round down"),
         OcrTextLine(bbox=(38, 50, 220, 14), text="# read timeout from settings"),
         OcrTextLine(bbox=(38, 70, 320, 14), text="timeout = data.get('timeout', 15)  # seconds before giving up"),
     ]
@@ -223,23 +333,22 @@ def test_translate_blocks_and_text_share_nmt_core_with_code_and_long_chunking(tm
     assert len(stubs["en_zh"].calls) == 1
     call = stubs["en_zh"].calls[0]
     assert call["max_decoding_length"] == 256
-    # 每个发给 NMT 的 chunk 均 <= 10 tokens，且纯代码/纯符号/整除行未送进 NMT
     assert all(len(row) <= 10 for row in call["batch"])
-    assert len(call["batch"]) == 4  # 2 条注释 + 长段被切为 2 块
+    assert len(call["batch"]) == 5  # 3 条注释 + 长段被切为 2 块
 
     code_out = done[0].translated_text.split("\n")
     assert code_out[0] == "def load_settings(path):"
-    assert code_out[1].strip() == "mid = (lo + hi) // 2"
+    assert code_out[1].strip() == "return a // b  # 译:round down"
     assert code_out[2].endswith("# 译:read timeout from settings")
     assert "timeout = data.get('timeout', 15)  # 译:seconds before giving up" in code_out[3]
     assert done[1].translated_text.endswith("\n---")
 
-    # 2. 纯代码 + 纯符号块：0 次 NMT 调用
+    # 纯代码 + 纯符号块：0 次 NMT 调用
     pure_blocks = [
         OcrTextBlock(
             bbox=(10, 10, 180, 14),
-            lines=[OcrTextLine(bbox=(10, 10, 180, 14), text="if timeout <= 0:")],
-            ocr_text="if timeout <= 0:",
+            lines=[OcrTextLine(bbox=(10, 10, 180, 14), text="return a // b")],
+            ocr_text="return a // b",
         ),
         OcrTextBlock(
             bbox=(10, 30, 60, 14),
@@ -250,9 +359,8 @@ def test_translate_blocks_and_text_share_nmt_core_with_code_and_long_chunking(tm
     before_calls = len(stubs["en_zh"].calls)
     same = translate_blocks_nmt(pure_blocks, source_lang="en", target_lang="zh", engine=engine)
     assert len(stubs["en_zh"].calls) == before_calls
-    assert [b.translated_text for b in same] == ["if timeout <= 0:", "2026-12-28"]
+    assert [b.translated_text for b in same] == ["return a // b", "2026-12-28"]
 
-    # 3. translate_text_nmt 共用核心：保留多行、代码行与自动方向判定
     resp = translate_text_nmt(
         TranslateRequest(text="def f():\n    # hello world\n\nOpen settings."),
         engine=engine,
@@ -266,8 +374,66 @@ def test_translate_blocks_and_text_share_nmt_core_with_code_and_long_chunking(tm
     ]
 
 
+def test_r4_corrupt_models_detected_in_probe_and_converted_to_logic_error(tmp_path: Path):
+    """R4 回归：损坏的非空 sentencepiece.model / config.json / shared_vocabulary.json / model.bin 均必须判为不可用且转 LogicError。"""
+    # 1. 构造完整合法双包确认基线为 available=True
+    base = tmp_path / "models"
+    en_zh_dir = _create_fake_pair_dir(base, "en_zh")
+    _create_fake_pair_dir(base, "zh_en")
+    assert validate_nmt_pair_dir(en_zh_dir) is None
+    assert probe_nmt_models([base]).complete is True
+    assert probe_nmt_capability([base]).available is True
+
+    # 2. 破坏 sentencepiece.model（非空垃圾字节）→ 探针 available=False，且真 _CTranslate2DirectionBackend 抛 LogicError(translate_failed) 而非 RuntimeError
+    orig_sp = (en_zh_dir / "sentencepiece.model").read_bytes()
+    (en_zh_dir / "sentencepiece.model").write_bytes(b"corrupt-non-empty-proto")
+    probe_bad_sp = probe_nmt_models([base])
+    assert probe_bad_sp.complete is False and "en_zh" in probe_bad_sp.corrupt_pairs
+    assert "sentencepiece.model" in probe_bad_sp.corrupt_pairs["en_zh"]
+    cap_bad_sp = probe_nmt_capability([base])
+    assert cap_bad_sp.available is False and "sentencepiece.model" in (cap_bad_sp.detail or "")
+
+    with pytest.raises(LogicError) as sp_err:
+        _CTranslate2DirectionBackend(en_zh_dir, intra_threads=1)
+    assert sp_err.value.code == ErrorCode.translate_failed and "SentencePiece" in sp_err.value.message
+
+    # 通过 LocalNmtEngine 调用同样报 LogicError(translate_failed) 并指出损坏原因
+    block = OcrTextBlock(
+        bbox=(0, 0, 80, 14),
+        lines=[OcrTextLine(bbox=(0, 0, 80, 14), text="Open Settings")],
+        ocr_text="Open Settings",
+    )
+    with pytest.raises(LogicError) as eng_sp_err:
+        translate_blocks_nmt([block], source_lang="en", target_lang="zh", engine=LocalNmtEngine([base]))
+    assert eng_sp_err.value.code == ErrorCode.translate_failed and "损坏" in eng_sp_err.value.message
+    (en_zh_dir / "sentencepiece.model").write_bytes(orig_sp)
+
+    # 3. 破坏 model/config.json（非法 JSON 与非对象根节点）
+    orig_cfg = (en_zh_dir / "model" / "config.json").read_bytes()
+    (en_zh_dir / "model" / "config.json").write_text("{broken json", encoding="utf-8")
+    assert probe_nmt_capability([base]).available is False
+    assert "config.json" in (validate_nmt_pair_dir(en_zh_dir) or "")
+    (en_zh_dir / "model" / "config.json").write_text("[]", encoding="utf-8")
+    assert probe_nmt_capability([base]).available is False
+    (en_zh_dir / "model" / "config.json").write_bytes(orig_cfg)
+
+    # 4. 破坏 model/shared_vocabulary.json
+    orig_vocab = (en_zh_dir / "model" / "shared_vocabulary.json").read_bytes()
+    (en_zh_dir / "model" / "shared_vocabulary.json").write_text("{}", encoding="utf-8")
+    assert probe_nmt_capability([base]).available is False
+    assert "shared_vocabulary.json" in (validate_nmt_pair_dir(en_zh_dir) or "")
+    (en_zh_dir / "model" / "shared_vocabulary.json").write_bytes(orig_vocab)
+
+    # 5. 破坏 model/model.bin（非法二进制头）→ 探针 available=False 且真 _CTranslate2DirectionBackend 抛 LogicError(translate_failed)
+    (en_zh_dir / "model" / "model.bin").write_bytes(b"not-a-ctranslate2-model-binary")
+    assert probe_nmt_capability([base]).available is False
+    assert "model.bin" in (validate_nmt_pair_dir(en_zh_dir) or "")
+    with pytest.raises(LogicError) as bin_err:
+        _CTranslate2DirectionBackend(en_zh_dir, intra_threads=1)
+    assert bin_err.value.code == ErrorCode.translate_failed and "CTranslate2" in bin_err.value.message
+
+
 def test_nmt_missing_models_truncation_and_empty_output_fail_loud(tmp_path: Path):
-    # 1. 空目录缺模型：显式抛 translate_failed，不下载不回退
     empty_engine = LocalNmtEngine([tmp_path / "no-models"])
     block = OcrTextBlock(
         bbox=(0, 0, 80, 14),
@@ -279,7 +445,6 @@ def test_nmt_missing_models_truncation_and_empty_output_fail_loud(tmp_path: Path
     assert missing_err.value.code == ErrorCode.translate_failed
     assert "en_zh" in missing_err.value.message
 
-    # 仅装了 en_zh 时，zh->en 仍显式失败
     _create_fake_pair_dir(tmp_path, "en_zh")
     partial_engine = LocalNmtEngine([tmp_path])
     zh_block = OcrTextBlock(
@@ -292,7 +457,6 @@ def test_nmt_missing_models_truncation_and_empty_output_fail_loud(tmp_path: Path
     assert missing_zh_en.value.code == ErrorCode.translate_failed
     assert "zh_en" in missing_zh_en.value.message
 
-    # 2. 达到 max_decoding_length 截断 → 显式 translate_failed
     trunc_engine = LocalNmtEngine(
         [tmp_path],
         max_decoding_length=32,
@@ -302,7 +466,6 @@ def test_nmt_missing_models_truncation_and_empty_output_fail_loud(tmp_path: Path
         translate_blocks_nmt([block], source_lang="en", target_lang="zh", engine=trunc_engine)
     assert trunc_err.value.code == ErrorCode.translate_failed and "截断" in trunc_err.value.message
 
-    # 3. 空译文 → 显式 translate_failed，绝不把原文冒充译文
     empty_out_engine = LocalNmtEngine(
         [tmp_path],
         backend_factory=lambda _p, _d: _StubBackend(handler=lambda batch, _l: [["\u2581"] for _ in batch]),
@@ -311,13 +474,12 @@ def test_nmt_missing_models_truncation_and_empty_output_fail_loud(tmp_path: Path
         translate_blocks_nmt([block], source_lang="en", target_lang="zh", engine=empty_out_engine)
     assert empty_out.value.code == ErrorCode.translate_failed and "空译文" in empty_out.value.message
 
-    # 4. 非法方向 → invalid_request
     with pytest.raises(LogicError) as bad_dir:
         translate_blocks_nmt([block], source_lang="en", target_lang="en", engine=empty_engine)
     assert bad_dir.value.code == ErrorCode.invalid_request
 
 
-def test_install_nmt_package_sha256_whitelist_no_stanza_and_probe_priority(tmp_path: Path):
+def test_install_nmt_package_sha256_whitelist_no_stanza_corrupt_reject_and_probe_priority(tmp_path: Path):
     assert [spec.pair for spec in NMT_MODEL_MANIFEST] == ["en_zh", "zh_en"]
     assert NMT_MAX_DECODING_LENGTH == 512
     assert "stanza/resources.json" not in NMT_EXTRACT_WHITELIST
@@ -329,14 +491,12 @@ def test_install_nmt_package_sha256_whitelist_no_stanza_and_probe_priority(tmp_p
         extra_entries={"../evil.txt": b"escape", "translate-en_zh-1_9/../../escape2.txt": b"escape2"},
     )
 
-    # 1. SHA256 不匹配拒绝安装
     dest_dir = tmp_path / "data_nmt" / "en_zh"
     with pytest.raises(LogicError) as bad_hash:
         install_nmt_package(archive, dest_dir, expected_sha256="0" * 64)
     assert bad_hash.value.code == ErrorCode.dependency_failed and "SHA256" in bad_hash.value.message
     assert not dest_dir.exists()
 
-    # 2. 合法安装：白名单文件齐全，stanza 与穿越路径彻底跳过
     installed = install_nmt_package(archive, dest_dir, expected_sha256=good_sha)
     assert installed == dest_dir
     for rel in NMT_REQUIRED_FILES:
@@ -345,14 +505,24 @@ def test_install_nmt_package_sha256_whitelist_no_stanza_and_probe_priority(tmp_p
     assert not (tmp_path / "evil.txt").exists()
     assert not (tmp_path / "escape2.txt").exists()
 
-    # 3. 缺必需文件拒绝安装
+    # 缺必需文件拒绝安装
     incomplete_zip = tmp_path / "incomplete.argosmodel"
     incomplete_sha = _build_fake_argos_zip(incomplete_zip, omit={"model/model.bin"})
     with pytest.raises(LogicError) as missing_file:
         install_nmt_package(incomplete_zip, tmp_path / "data_nmt" / "broken", expected_sha256=incomplete_sha)
     assert missing_file.value.code == ErrorCode.dependency_failed and "model/model.bin" in missing_file.value.message
 
-    # 4. 多目录优先级探测（用户数据根优先，其次程序根预置目录）
+    # 包内 sentencepiece.model 损坏同样在安装阶段拦截，绝不落盘到目标目录
+    corrupt_zip = tmp_path / "corrupt-sp.argosmodel"
+    corrupt_sha = _build_fake_argos_zip(corrupt_zip, overrides={"sentencepiece.model": b"garbage-proto"})
+    corrupt_dest = tmp_path / "data_nmt" / "corrupt_target"
+    with pytest.raises(LogicError) as corrupt_install:
+        install_nmt_package(corrupt_zip, corrupt_dest, expected_sha256=corrupt_sha)
+    assert corrupt_install.value.code == ErrorCode.dependency_failed
+    assert "sentencepiece.model" in corrupt_install.value.message
+    assert not corrupt_dest.exists()
+
+    # 多目录优先级探测（用户数据根优先，其次程序根预置目录）
     bundled_root = tmp_path / "bundled_nmt"
     _create_fake_pair_dir(bundled_root, "en_zh")
     _create_fake_pair_dir(bundled_root, "zh_en")
@@ -364,7 +534,7 @@ def test_install_nmt_package_sha256_whitelist_no_stanza_and_probe_priority(tmp_p
 
     probe_both = probe_nmt_models([tmp_path / "data_nmt", bundled_root])
     assert probe_both.complete is True
-    assert probe_both.pair_dirs["en_zh"] == dest_dir  # 用户目录优先
-    assert probe_both.pair_dirs["zh_en"] == bundled_root / "zh_en"  # 程序根兜底
+    assert probe_both.pair_dirs["en_zh"] == dest_dir
+    assert probe_both.pair_dirs["zh_en"] == bundled_root / "zh_en"
     cap_ok = probe_nmt_capability([tmp_path / "data_nmt", bundled_root])
     assert cap_ok.available is True
